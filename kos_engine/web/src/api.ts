@@ -265,9 +265,42 @@ export const kosApi = {
         source_client: string;
         title: string;
         updated_at: string;
+        dangling_at?: string | null;
         mappings: Array<{ facet_type: FacetType; node_id: string; canonical_label: string }>;
       }>
     >("/v1/bridge/sessions?limit=30"),
+
+  getDanglingSessions: () =>
+    requestJson<
+      Array<{
+        session_uid: string;
+        source_client: string;
+        title: string;
+        updated_at: string;
+        dangling_at?: string | null;
+        mappings: Array<{ facet_type: FacetType; node_id: string; canonical_label: string }>;
+      }>
+    >("/v1/bridge/sessions/dangling?limit=50"),
+
+  deleteSession: (session_uid: string) =>
+    requestJson<{
+      deleted: boolean;
+      session_uid: string | null;
+      mappings_removed: number;
+      activation_reclaimed: number;
+    }>(`/v1/bridge/sessions/${encodeURIComponent(session_uid)}?reclaim_activation=true`, { method: "DELETE" }),
+
+  reclaimActivations: () =>
+    requestJson<{ reclaimed: number }>("/v1/bridge/activations/reclaim", { method: "POST" }),
+
+  purgeDangling: (source_client?: string) =>
+    requestJson<{ purged: number; mappings_removed: number; activation_reclaimed: number }>(
+      "/v1/bridge/sessions/purge",
+      {
+        method: "POST",
+        body: JSON.stringify({ source_client: source_client ?? null, reclaim_activation: true }),
+      },
+    ),
 
   getCollections: () =>
     requestJson<

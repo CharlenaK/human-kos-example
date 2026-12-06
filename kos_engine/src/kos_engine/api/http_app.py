@@ -91,6 +91,24 @@ class CherryStudioImportRequest(BaseModel):
     filter_secrets: bool = True
 
 
+class BridgeSessionRefsRequest(BaseModel):
+    source_client: str = Field(..., description="Client identifier, e.g. 'open_webui'")
+    external_session_ids: List[str] = Field(..., min_length=1)
+
+
+class BridgePurgeRequest(BaseModel):
+    source_client: Optional[str] = None
+    reclaim_activation: bool = False
+
+
+class BridgeReconcileRequest(BaseModel):
+    source_client: str
+    known_external_ids: List[str] = Field(default_factory=list)
+    mark_dangling: bool = True
+    commit: bool = False
+    reclaim_activation: bool = False
+
+
 def _fallback_map_html() -> str:
     return (
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
@@ -339,9 +357,70 @@ def create_app(
     ) -> List[Dict[str, Any]]:
         return [s.model_dump() for s in bridge_db.list_sessions(limit=limit, source_client=source_client)]
 
+    @app.get("/v1/bridge/sessions/dangling")
+    def api_bridge_dangling_sessions(
+        source_client: Optional[str] = Query(None),
+        limit: int = Query(200, ge=1, le=500),
+    ) -> List[Dict[str, Any]]:
+        return [
+            s.model_dump()
+            for s in bridge_db.list_dangling_sessions(source_client=source_client, limit=limit)
+        ]
+
+    # Declared before `/v1/bridge/sessions/{session_uid}` so the literal path wins.
+    @app.delete("/v1/bridge/sessions/by-external")
+    def api_bridge_delete_by_external(
+        source_client: str = Query(..., description="Client identifier, e.g. 'open_webui'"),
+        external_session_id: str = Query(..., description="Client-side conversation id"),
+        reclaim_activation: bool = Query(False),
+    ) -> Dict[str, Any]:
+        return bridge_db.delete_session_by_external(
+            source_client,
+            external_session_id,
+            reclaim_activation=reclaim_activation,
+        )
+
+    @app.post("/v1/bridge/sessions/mark-dangling")
+    def api_bridge_mark_dangling(req: BridgeSessionRefsRequest) -> Dict[str, Any]:
+        return bridge_db.mark_dangling_by_external(req.source_client, req.external_session_ids)
+
+    @app.post("/v1/bridge/sessions/reconcile")
+    def api_bridge_reconcile(req: BridgeReconcileRequest) -> Dict[str, Any]:
+        result = bridge_db.reconcile_dangling(
+            req.source_client,
+            req.known_external_ids,
+            mark=req.mark_dangling,
+        )
+        if not req.commit:
+            return {**result, "committed": False, "purged": 0}
+        purge = bridge_db.purge_dangling(req.source_client, reclaim_activation=req.reclaim_activation)
+        return {
+            **result,
+            "committed": True,
+            "purged": purge["purged"],
+            "mappings_removed": purge["mappings_removed"],
+            "activation_reclaimed": purge["activation_reclaimed"],
+        }
+
+    @app.post("/v1/bridge/sessions/purge")
+    def api_bridge_purge(req: BridgePurgeRequest) -> Dict[str, Any]:
+        return bridge_db.purge_dangling(req.source_client, reclaim_activation=req.reclaim_activation)
+
+    @app.delete("/v1/bridge/sessions/{session_uid}")
+    def api_bridge_delete_session(
+        session_uid: str,
+        reclaim_activation: bool = Query(False),
+    ) -> Dict[str, Any]:
+        return bridge_db.delete_session(session_uid, reclaim_activation=reclaim_activation)
+
     @app.get("/v1/bridge/activations")
     def api_bridge_activations(limit: int = Query(100, ge=1, le=1000)) -> List[Dict[str, Any]]:
         return [a.model_dump() for a in bridge_db.list_activations(limit=limit)]
+
+    @app.post("/v1/bridge/activations/reclaim")
+    def api_bridge_reclaim_activations() -> Dict[str, Any]:
+        reclaimed = bridge_db.reclaim_orphan_activations()
+        return {"reclaimed": reclaimed, "bridge_stats": bridge_db.get_stats()}
 
     @app.get("/v1/bridge/collections")
     def api_bridge_collections(limit: int = Query(20, ge=1, le=100)) -> List[Dict[str, Any]]:

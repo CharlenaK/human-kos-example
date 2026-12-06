@@ -211,24 +211,125 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
         sessionsOut.innerHTML = `<div class="kos-row-meta">DB III 当前为干净状态（0 条会话）。</div>`;
       } else {
         for (const s of sessions) {
-          const el = document.createElement("div");
-          el.className = "kos-inner-row";
-          const tags = s.mappings
-            .map((m) => `<span class="kos-badge-neutral">${escapeHtml(m.facet_type)}: ${escapeHtml(m.canonical_label)}</span>`)
-            .join(" ");
-          el.innerHTML = `
-            <div class="kos-inner-row-main">
-              <span class="kos-row-label">${escapeHtml(s.title)}</span>
-              <span class="kos-code-id">${escapeHtml(s.source_client)} · ${escapeHtml(s.session_uid)}</span>
-              <div class="kos-hud-row">${tags || '<span class="kos-row-meta">尚未挂载分面</span>'}</div>
-            </div>
-          `;
-          sessionsOut.appendChild(el);
+          sessionsOut.appendChild(renderSessionRow(s));
+        }
+        const dangling = sessions.filter((s) => Boolean(s.dangling_at));
+        if (dangling.length > 0) {
+          sessionsOut.appendChild(renderPurgeRow(dangling.length));
         }
       }
     } catch (err) {
       cb.onToast(`刷新账本失败：${String(err)}`);
     }
+  }
+
+  /** One DB III session card with a two-step, in-place delete confirmation. */
+  function renderSessionRow(s: {
+    session_uid: string;
+    source_client: string;
+    title: string;
+    dangling_at?: string | null;
+    mappings: Array<{ facet_type: FacetType; canonical_label: string }>;
+  }): HTMLElement {
+    const el = document.createElement("div");
+    el.className = "kos-inner-row";
+    const tags = s.mappings
+      .map((m) => `<span class="kos-badge-neutral">${escapeHtml(m.facet_type)}: ${escapeHtml(m.canonical_label)}</span>`)
+      .join(" ");
+    const danglingBadge = s.dangling_at
+      ? `<span class="kos-badge-neutral" title="源客户端已报告该会话被删除">源会话已删除</span>`
+      : "";
+
+    const main = document.createElement("div");
+    main.className = "kos-inner-row-main";
+    main.innerHTML = `
+      <span class="kos-row-label">${escapeHtml(s.title)}</span>
+      <span class="kos-code-id">${escapeHtml(s.source_client)} · ${escapeHtml(s.session_uid)}</span>
+      <div class="kos-hud-row">${danglingBadge}${tags || '<span class="kos-row-meta">尚未挂载分面</span>'}</div>
+    `;
+
+    let armed = false;
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "kos-btn kos-btn-secondary";
+    deleteBtn.textContent = "删除";
+    deleteBtn.title = `从 DB III 删除该会话及其 ${s.mappings.length} 个五维锚点`;
+    deleteBtn.addEventListener("click", async () => {
+      if (!armed) {
+        // First click only arms the action: no dialog, no accidental data loss.
+        armed = true;
+        deleteBtn.textContent = "确认删除";
+        cb.onToast(
+          `再点一次「确认删除」：将从 DB III 移除该会话与 ${s.mappings.length} 个五维锚点（源会话不受影响）。`,
+        );
+        window.setTimeout(() => {
+          if (!armed) return;
+          armed = false;
+          deleteBtn.textContent = "删除";
+        }, 8000);
+        return;
+      }
+      armed = false;
+      deleteBtn.disabled = true;
+      try {
+        const res = await kosApi.deleteSession(s.session_uid);
+        cb.onToast(
+          res.deleted
+            ? `已从 DB III 删除会话，回收 ${res.mappings_removed} 条锚点。`
+            : "该会话已不存在（幂等删除）。",
+        );
+        await refreshBridge();
+      } catch (err) {
+        deleteBtn.disabled = false;
+        deleteBtn.textContent = "删除";
+        cb.onToast(`删除失败：${String(err)}`);
+      }
+    });
+
+    el.appendChild(main);
+    el.appendChild(deleteBtn);
+    return el;
+  }
+
+  /** Bulk purge for sessions whose source conversation is already gone. */
+  function renderPurgeRow(count: number): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "kos-inner-row";
+    const main = document.createElement("div");
+    main.className = "kos-inner-row-main";
+    main.innerHTML = `<span class="kos-row-meta">${count} 条会话的源对话已删除，可确认后一并清理。</span>`;
+    let armed = false;
+    const purgeBtn = document.createElement("button");
+    purgeBtn.type = "button";
+    purgeBtn.className = "kos-btn kos-btn-secondary";
+    purgeBtn.textContent = "清理待确认";
+    purgeBtn.addEventListener("click", async () => {
+      if (!armed) {
+        armed = true;
+        purgeBtn.textContent = "确认清理";
+        cb.onToast(`再点一次「确认清理」：将删除 ${count} 条 dangling 会话及其锚点，并回收独占激活度。`);
+        window.setTimeout(() => {
+          if (!armed) return;
+          armed = false;
+          purgeBtn.textContent = "清理待确认";
+        }, 8000);
+        return;
+      }
+      armed = false;
+      purgeBtn.disabled = true;
+      try {
+        const res = await kosApi.purgeDangling();
+        cb.onToast(`已清理 ${res.purged} 条 dangling 会话，回收 ${res.mappings_removed} 条锚点。`);
+        await refreshBridge();
+      } catch (err) {
+        purgeBtn.disabled = false;
+        purgeBtn.textContent = "清理待确认";
+        cb.onToast(`清理失败：${String(err)}`);
+      }
+    });
+    row.appendChild(main);
+    row.appendChild(purgeBtn);
+    return row;
   }
 
   refreshBtn.addEventListener("click", () => void refreshBridge());
