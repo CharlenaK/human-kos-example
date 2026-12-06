@@ -71,6 +71,12 @@ def _strip_model_tools(body: Dict[str, Any]) -> None:
     announcing "nothing was deleted" — contradicting the plugin. A system-message
     hint did not stop it. A deterministic command needs no tools, so the turn runs
     tool-free.
+
+    `/attach confirm` gets the same treatment for the same reason: the write already
+    happened in `inlet`. Left with tools, the model called the DB III write tool with
+    the same anchors and persisted a second session behind the user's back. The engine
+    no longer exposes that tool, and this strip keeps the confirm turn from growing a
+    model-driven write path in any future client build.
     """
     for key in ("tool_ids", "tools", "tool_servers"):
         if key in body:
@@ -536,6 +542,9 @@ class Filter:
             )
             messages.insert(0, {"role": "system", "content": summary_note})
             await self._emit_status(__event_emitter__, f"已挂载 {len(applied)} 个五维锚点至 DB III", done=True)
+            # The mount is already persisted; the model has nothing left to do here and
+            # must not be able to reach a DB III write while it explains the result.
+            _strip_model_tools(body)
             return body
 
         m_gc = _ATTACH_GC_RE.match(user_text)
