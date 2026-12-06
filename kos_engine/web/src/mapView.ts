@@ -162,6 +162,9 @@ export class KnowledgeWorldMap {
   private suppressCameraRefresh = false;
   private loadSeq = 0;
   private lastViewportKey = "";
+  /** Sorted ids of the extension packs the engine currently has mounted. */
+  private mountedPackSignature = "";
+  private initialized = false;
 
   constructor(
     container: HTMLElement,
@@ -281,6 +284,35 @@ export class KnowledgeWorldMap {
     this.sigma.getCamera().setState({ x: 0.5, y: 0.5, ratio: 1.05, angle: 0 });
     this.suppressCameraRefresh = false;
     await this.loadViewport([0, 0, 10000, 10000], true);
+    this.drawVoronoi();
+    this.drawLabels();
+    this.initialized = true;
+  }
+
+  /**
+   * Re-sync the map with the engine's mounted extension packs (FEAT-16).
+   *
+   * The viewport and Voronoi partition layers are the union of the core pack and every
+   * mounted standard pack, so a mount/unmount changes what the map should show. The
+   * viewport cache key includes the pack signature, and an explicit reload is forced so
+   * an unchanged camera position still refetches.
+   */
+  setMountedPacks(packIds: string[]): void {
+    const signature = [...packIds].sort().join(",");
+    if (signature === this.mountedPackSignature) return;
+    this.mountedPackSignature = signature;
+    if (!this.initialized) return;
+    this.lastViewportKey = "";
+    void this.reloadLayers();
+  }
+
+  private async reloadLayers(): Promise<void> {
+    try {
+      this.partitions = await kosApi.getPartitions();
+    } catch {
+      // Keep the previous partition layer rather than blanking the underlay.
+    }
+    await this.loadViewport(this.currentWorldBbox(), true);
     this.drawVoronoi();
     this.drawLabels();
   }
@@ -501,7 +533,7 @@ export class KnowledgeWorldMap {
 
     const span = Math.max(1, bbox[2] - bbox[0]);
     const quant = Math.max(1, Math.min(50, Math.round(span / 40)));
-    const qKey = `${this.zoomTier}|${facets.join(",")}|${Math.round(bbox[0] / quant)},${Math.round(bbox[1] / quant)},${Math.round(bbox[2] / quant)},${Math.round(bbox[3] / quant)}`;
+    const qKey = `${this.zoomTier}|${facets.join(",")}|${Math.round(bbox[0] / quant)},${Math.round(bbox[1] / quant)},${Math.round(bbox[2] / quant)},${Math.round(bbox[3] / quant)}|${this.mountedPackSignature}`;
     if (!force && qKey === this.lastViewportKey) {
       return;
     }
@@ -529,6 +561,9 @@ export class KnowledgeWorldMap {
 
       this.graph.clear();
       for (const n of vp.nodes) {
+        // Node ids are the graph key: a payload that repeats an id (a pack re-shipping a
+        // core bridge node) must never abort the whole render and blank the map.
+        if (this.graph.hasNode(n.node_id)) continue;
         const fullLabel = n.canonical_label_zh || n.canonical_label_en || n.node_id;
         const shortLabel = truncateMapLabel(fullLabel);
         const [dx, dy] = spreadCoords.get(n.node_id) || [n.map_x, n.map_y];
@@ -574,8 +609,12 @@ export class KnowledgeWorldMap {
       this.sigma.refresh();
       this.drawVoronoi();
       this.drawLabels();
+      const extensionNodeCount = vp.nodes.filter((n) => (n.pack_id || "core") !== "core").length;
+      const extTag = extensionNodeCount > 0 ? ` · 含扩展包 ${extensionNodeCount}` : "";
       const capTag = vp.truncated ? "（已按视口截断）" : "";
-      this.onStatusUpdate(`LoD T${vp.zoom_tier} · ${vp.total_returned} 节点 · ${vp.edges.length} 边 ${capTag}`.trim());
+      this.onStatusUpdate(
+        `LoD T${vp.zoom_tier} · ${vp.total_returned} 节点 · ${vp.edges.length} 边${extTag} ${capTag}`.trim(),
+      );
     } catch (err) {
       if (seq === this.loadSeq) {
         this.onStatusUpdate(`视口拉取失败: ${String(err)}`);
@@ -615,6 +654,10 @@ export class KnowledgeWorldMap {
       .sort((a, b) => b.node_count - a.node_count);
 
     for (const part of layerParts) {
+      // Mounted extension packs ship their own partitions in the same coordinate space.
+      // Outline them only, so the core partition fill stays legible (FEAT-16).
+      const isExtension = (part.pack_id || "core") !== "core";
+      ctx.setLineDash(isExtension ? [4, 4] : []);
       const rings = part.geometry?.coordinates || [];
       for (const ring of rings) {
         if (!Array.isArray(ring) || ring.length < 3) continue;
@@ -626,12 +669,15 @@ export class KnowledgeWorldMap {
           else ctx.lineTo(pt.x, pt.y);
         }
         ctx.closePath();
-        ctx.fillStyle = this.palette.facetSoft[part.facet_type];
-        ctx.fill();
+        if (!isExtension) {
+          ctx.fillStyle = this.palette.facetSoft[part.facet_type];
+          ctx.fill();
+        }
         ctx.strokeStyle = this.palette.voronoiStroke;
         ctx.stroke();
       }
     }
+    ctx.setLineDash([]);
 
     // Greedy non-overlapping Voronoi label placement avoiding the top-left HUD
     const placedBoxes: Array<[number, number, number, number]> = [];
