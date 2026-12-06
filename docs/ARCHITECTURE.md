@@ -21,7 +21,7 @@ All six contract domains are implemented in pure Python 3.11+ with zero client c
 3. **Strict Five-Facet Physical Isolation** (`retrieval.py`): Every query filters `kos_facet_pool(is_active = 1)` and `facet_type ∈ {DOMAIN, ACTIVITY, PROCESS, ARTIFACT, STANCE}` independently — never mixing Top-K candidates across facets.
 4. **Adjacency &amp; Multi-Hop Edge Traversal** (`traversal.py`): Bounded BFS over `kos_edges` (`oa:cooccur`, `skos:related`, `skos:closeMatch`, `skos:broader`, etc.) and attached extension packs (`unesco`, `cn_rel.cn_relations`), with default `polarity = 1` (negative edges `polarity = -1` require explicit opt-in), `min_ic >= 1.5`, and `exclude_roots = True`.
 5. **Provenance &amp; License Governance** (`provenance.py`): `inspect_license_boundary()` traces every node/pack to `kos_provenance`, returning `share_alike_triggered`, `local_only_triggered`, and deduplicated `required_notices`.
-6. **Spatial Viewport &amp; Voronoi Partitions** (`spatial.py`): Queries `kos_spatial` R\*Tree + `min_zoom_tier` (0–3) capped at `<= 5,000` nodes per viewport frame, and normalizes `kos_map_partitions` polygons to standard GeoJSON.
+6. **Spatial Viewport &amp; Voronoi Partitions** (`spatial.py`): Queries `kos_spatial` R\*Tree + `min_zoom_tier` (0–3) capped at `<= 5,000` nodes per viewport frame, unions every mounted standard extension pack (LoD budget shared per tier, round-robin per pack), folds nodes whose fan exceeds `MAX_NODE_EDGES`, skips `ORDER BY info_content` on tiers where `info_content` is constant, and normalizes `kos_map_partitions` polygons to standard GeoJSON.
 
 ## 3. Transport Projections (`kos_engine/src/kos_engine/api/`)
 
@@ -29,7 +29,7 @@ A single pure-Python core projects simultaneously to:
 
 - **In-Process Python SDK**: `from kos_engine import KosWorkspace`
 - **Local HTTP / Viewport API (`http_app.py`)**: FastAPI endpoints under `/v1/*` plus hosted single-file 2D Knowledge World Map at `/map`
-- **MCP Server (`mcp_server.py`)**: Official `mcp>=2.3` `MCPServer` supporting `stdio` &amp; `streamable-http` plus Open WebUI MCP Apps resource `ui://kos-engine/map` (`text/html;profile=mcp-app`, `< 5 MB`, zero external CDN)
+- **MCP Server (`mcp_server.py`)**: Official `mcp>=2.3` `MCPServer` supporting `stdio` &amp; `streamable-http` plus Open WebUI MCP Apps resource `ui://kos-engine/map` (`text/html;profile=mcp-app`, `< 5 MB`, zero external CDN). The tool surface is deliberately **read-only for DB III**: there is no model-callable session write, because the model once used one during `/attach confirm` to persist a duplicate session. Persistence stays on the human-driven `POST /v1/bridge/attach/confirm` (the `/attach confirm` Filter). The hosted map completes the MCP Apps guest handshake (`ui/initialize` → `ui/notifications/initialized`) so the host does not report "App did not initialize"
 
 ## 4. 2D Knowledge World Map (`kos_engine/web/`)
 
