@@ -322,3 +322,76 @@ async def test_chat_delete_sync_purge_policy_and_deleted_all(tmp_path: Path) -> 
         bridge.close()
         ws.close()
 
+
+@pytest.mark.asyncio
+async def test_attach_gc_scan_marks_lost_events_without_deleting(tmp_path: Path) -> None:
+    """`/attach gc scan` repairs events that were dropped while kos-engine was down.
+
+    The scan only marks: sessions whose chat disappeared are flagged dangling, the
+    ledger keeps its rows, and deletion still requires `/attach gc confirm`.
+    A failed chat-list read must not be mistaken for "every chat is gone".
+    """
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            filter_mod = _load_module(ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_scan")
+            filt = filter_mod.Filter(http_client=client)
+            node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+
+            for chat in ("keep-1", "gone-1"):
+                await client.post(
+                    "/v1/bridge/attach/confirm",
+                    json={
+                        "session": {
+                            "source_client": "open_webui",
+                            "external_session_id": chat,
+                            "title": f"会话 {chat}",
+                            "content_text": f"正文 {chat}",
+                        },
+                        "bindings": [{"facet_type": "PROCESS", "node_id": node.node_id}],
+                    },
+                )
+            assert bridge.get_stats()["sessions"] == 2
+
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            async def known_only_keep(user):
+                return {"keep-1"}
+
+            filt._known_chat_ids = known_only_keep
+            out = await filt.inlet(
+                {"chat_id": "owui-scan-1", "messages": [{"role": "user", "content": "/attach gc scan"}]},
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            report = out["messages"][0]["content"]
+            assert "对账" in report
+            assert "新增标记：1" in report
+            # marked, not deleted: the ledger keeps both rows
+            assert {s.external_session_id for s in bridge.list_sessions()} == {"keep-1", "gone-1"}
+            dangling = bridge.list_dangling_sessions()
+            assert [s.external_session_id for s in dangling] == ["gone-1"]
+
+            # a failed read must not be read as "all chats are gone"
+            async def unreadable(user):
+                return None
+
+            filt._known_chat_ids = unreadable
+            out2 = await filt.inlet(
+                {"chat_id": "owui-scan-2", "messages": [{"role": "user", "content": "/attach gc scan"}]},
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            assert "无法读取" in out2["messages"][0]["content"]
+            assert len(bridge.list_dangling_sessions()) == 1
+            assert bridge.get_stats()["sessions"] == 2
+    finally:
+        bridge.close()
+        ws.close()
+

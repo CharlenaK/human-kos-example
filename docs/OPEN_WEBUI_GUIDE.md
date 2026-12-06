@@ -246,7 +246,7 @@ DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂
 
 3. **控制台逐条删**：打开 <http://127.0.0.1:8787/map> → **映射工作台** → **已记录会话**，每条右侧有「删除」。第一次点击只是进入「确认删除」待命态并提示会影响几个锚点，再点一次才真正删除。
 
-> 事件是「删除之后」的通知，且 kos-engine 没启动时会被静默丢弃。所以停机期间删掉的会话，用 `POST /v1/bridge/sessions/reconcile` 补齐；注意 `/attach gc` 只列已被标记的 dangling，**没有「扫描漏标」入口**，修复后才会出现在清单里。
+> 事件是「删除之后」的通知，且 kos-engine 没启动时会被静默丢弃。所以停机期间删掉的会话，先输入 `/attach gc scan` 对账：Filter 直接读本用户的会话列表，与 DB III 里 `source_client=open_webui` 的记录做差集，**只标记、不删除**；标记后再用 `/attach gc` 查看、`/attach gc confirm …` 清理。读不到会话列表时它会明确报错并保持账本不动。
 
 > 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。
 

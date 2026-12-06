@@ -237,11 +237,14 @@ class Filter:
         emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
         messages: List[Dict[str, Any]],
         chat_id: str = "",
+        user: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Deterministic dangling-session review and cleanup.
+        """Deterministic dangling-session review, scan and cleanup.
 
         Nothing is deleted on the listing pass: the operator sees exactly which
         DB III sessions lost their source conversation and confirms explicitly.
+        `scan` covers the events that never arrived (kos-engine down at delete
+        time): it diffs DB III against the user's live chat ids and only *marks*.
         """
 
         async def publish(text: str) -> None:
@@ -250,7 +253,12 @@ class Filter:
             await self._emit_message(emitter, text)
 
         tokens = [tok for tok in re.split(r"[\s,，;；]+", (args or "").strip()) if tok]
-        confirming = bool(tokens) and tokens[0].lower() in {"confirm", "确认", "--confirm"}
+        action = tokens[0].lower() if tokens else ""
+        if action in {"scan", "rescan", "扫描", "对账"}:
+            await self._handle_gc_scan(user, emitter, messages, publish)
+            return
+
+        confirming = action in {"confirm", "确认", "--confirm"}
         if not confirming:
             rows = await self._request_json(
                 "GET",
@@ -354,6 +362,117 @@ class Filter:
         )
         await self._emit_status(emitter, f"已删除 {removed} 条会话", done=True)
 
+    async def _handle_gc_scan(
+        self,
+        user: Optional[Dict[str, Any]],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        messages: List[Dict[str, Any]],
+        publish: Callable[[str], Awaitable[None]],
+    ) -> None:
+        """Mark DB III rows whose chat is gone but whose event never arrived.
+
+        `chat.deleted` is fire-and-forget and swallowed on error, so a chat deleted
+        while kos-engine is down leaves a session that never becomes dangling and
+        therefore never shows up in `/attach gc`. This pass diffs DB III against
+        the user's live chat ids and only *marks* — deleting stays behind the
+        existing `confirm` step.
+        """
+        known = await self._known_chat_ids(user)
+        if known is None:
+            note = (
+                "无法读取本用户的 Open WebUI 会话列表，因此不能判断哪些会话已经消失；"
+                "本次没有修改任何记录。`/attach gc` 仍可列出已被事件标记的条目；"
+                "如需手工对账，可调用 `POST /v1/bridge/sessions/reconcile`。"
+            )
+            messages.insert(0, {"role": "system", "content": f"[Human KOS /attach gc scan] {note}"})
+            await publish(f"**Human KOS 插件输出（非模型生成）**\n\n{note}")
+            await self._emit_status(emitter, "无法读取会话列表，未做标记", done=True)
+            return
+
+        result = await self._post_json(
+            "/v1/bridge/sessions/reconcile",
+            {
+                "source_client": "open_webui",
+                "known_external_ids": sorted(known),
+                "mark_dangling": True,
+                "commit": False,
+            },
+        )
+        scanned = int(result.get("scanned") or 0)
+        marked = int(result.get("newly_marked") or 0)
+        orphans = list(result.get("orphans") or [])
+
+        lines = [
+            "[Human KOS /attach gc scan 对账结果]",
+            f"- DB III 中本 Client 会话：{scanned} 条",
+            f"- Open WebUI 现存会话：{len(known)} 条",
+            f"- 本次新增标记：{marked} 条",
+        ]
+        if orphans:
+            lines.append("")
+            lines.append("已标记为「源会话已删除」（未删除，需人工确认）：")
+            for uid in orphans[:10]:
+                lines.append(f"- `{uid}`")
+            if len(orphans) > 10:
+                lines.append(f"- …另有 {len(orphans) - 10} 条")
+            lines.append("")
+            lines.append("现在可以输入 `/attach gc` 查看清单，再用 `/attach gc confirm …` 清理。")
+        else:
+            lines.append("")
+            lines.append("DB III 与 Open WebUI 会话列表一致，没有漏标记录。")
+        report = "\n".join(lines)
+
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": (
+                    "[Human KOS /attach gc] 对账由插件直接完成（只标记、不删除）。\n\n"
+                    + report
+                    + "\n\n"
+                    + _GC_AUTHORITY_NOTE
+                ),
+            },
+        )
+        await publish("**Human KOS 插件输出（非模型生成）**\n\n" + report)
+        await self._emit_status(emitter, f"对账完成：新增标记 {marked} 条", done=True)
+
+    async def _known_chat_ids(
+        self, user: Optional[Dict[str, Any]]
+    ) -> Optional[set]:
+        """Every chat id owned by the user, or None when the host APIs are unavailable.
+
+        Runs inside Open WebUI, so the ORM is imported directly instead of calling
+        back over HTTP (no token, no loopback, no extra port). Archived chats count
+        as alive: archiving does not delete the record. Returning None rather than
+        an empty set keeps a read failure from being mistaken for "all deleted".
+        """
+        if not isinstance(user, dict) or not user.get("id"):
+            return None
+        try:
+            from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+        except Exception:
+            return None
+
+        ids: set = set()
+        page = 100
+        skip = 0
+        try:
+            while skip < 20000:
+                rows = await Chats.get_chat_list_by_user_id(
+                    user["id"], include_archived=True, skip=skip, limit=page
+                )
+                for row in rows:
+                    chat_id = str(getattr(row, "id", "") or "")
+                    if chat_id:
+                        ids.add(chat_id)
+                if len(rows) < page:
+                    break
+                skip += page
+        except Exception:
+            return None
+        return ids
+
     async def inlet(
         self,
         body: Dict[str, Any],
@@ -422,7 +541,7 @@ class Filter:
         m_gc = _ATTACH_GC_RE.match(user_text)
         if m_gc:
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
-            await self._handle_gc(m_gc.group(1) or "", __event_emitter__, messages, chat_id)
+            await self._handle_gc(m_gc.group(1) or "", __event_emitter__, messages, chat_id, __user__)
             # Deterministic turn: no tools, so the model cannot "verify" the result
             # against post-operation counters and contradict the plugin.
             _strip_model_tools(body)

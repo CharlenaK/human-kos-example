@@ -55,7 +55,7 @@
 删除 Open WebUI 里的会话**不会**自动删除 DB III 中已挂载的五维锚点——DB III 是独立账本，锚点的价值也高于其出处会话。三处入口用来保持两边一致：
 
 1. **自动打标记**：`kos_chat_delete_sync.py` 订阅 `chat.deleted`。默认 Valve `on_chat_deleted = mark_dangling`，只把对应会话标记为「源会话已删除」，不删数据；改为 `purge` 则立即删除对应记录。
-2. **对话内对账**：`/attach gc` 列出所有待清理会话（含会话标题、锚点数、标记时间），确认后输入 `/attach gc confirm all` 或 `/attach gc confirm <session_uid> …` 才真正删除。该指令由 Filter 确定性处理，不经过 LLM。
+2. **对话内对账**：`/attach gc` 列出所有待清理会话（含会话标题、锚点数、标记时间），确认后输入 `/attach gc confirm all` 或 `/attach gc confirm <session_uid> …` 才真正删除。该指令由 Filter 确定性处理，不经过 LLM。若事件没送达（见下方「漏收事件」），先输入 `/attach gc scan`：Filter 直接读 Open WebUI 的会话列表，与 DB III 做差集，**只标记、不删除**，标记后再走 `gc` 清单确认。
 3. **控制台逐条删除**：<http://127.0.0.1:8787/map> → 映射工作台 → 已记录会话，每条右侧「删除」按钮；首次点击进入「确认删除」待命态并提示影响面，再次点击才执行。
 
 ### `/attach gc` 为什么是「确定性回合」
@@ -76,4 +76,4 @@
 - `on_chat_deleted_all = mark_dangling`（默认）：**什么都不做**——无法精确定位要标记哪几条，宁可不动账本；
 - Valve 是整体覆盖式写入：通过 `POST /api/v1/functions/id/<id>/valves/update` 只发一个键会清掉其余键，必须发送完整的 Valve 字典。
 
-> 事件是「删除后」通知且失败只写日志，因此 kos-engine 停机期间漏收的事件需要靠 `/attach gc` 或 `POST /v1/bridge/sessions/reconcile` 补齐。实测确认：停机期间删掉的会话不会自动变成 `dangling`；`reconcile` 用当前会话 id 做差集能修复，但 `/attach gc` 只列 `dangling`、**没有「扫描漏标」入口**，修复目前只能调 HTTP 接口。
+> 事件是「删除后」通知且失败只写日志，因此 kos-engine 停机期间漏收的事件需要靠 `/attach gc scan` 或 `POST /v1/bridge/sessions/reconcile` 补齐。实测确认：停机期间删掉的会话不会自动变成 `dangling`；`scan` 用当前会话 id 做差集后标记，随后 `/attach gc` 就能列出并清理。`scan` 只标记不删除，且读不到会话列表时（例如宿主内部接口不可用）会明确报错并保持账本不动。
