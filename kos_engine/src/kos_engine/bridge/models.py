@@ -34,6 +34,10 @@ class SessionRecord(BaseModel):
     imported_at: str
     metadata: Dict[str, Any] = Field(default_factory=dict)
     mappings: List["FacetBinding"] = Field(default_factory=list)
+    # Set when the owning client reports the source conversation as deleted
+    # (`chat.deleted` in Open WebUI) or a reconcile pass proves it is gone.
+    # A dangling session is kept for human review until it is purged.
+    dangling_at: Optional[str] = None
 
 
 class FacetBinding(BaseModel):

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
     updated_at          TEXT NOT NULL,
     imported_at         TEXT NOT NULL,
     metadata_json       TEXT NOT NULL DEFAULT '{}',
+    dangling_at         TEXT,
     UNIQUE (source_client, external_session_id)
 );
 
@@ -143,7 +144,7 @@ def compute_effective_activation(
 class PersonalBridgeDB:
     """Writable personal mapping ledger (DB III: `personal_bridge.sqlite`)."""
 
-    SCHEMA_VERSION = "1.0.0"
+    SCHEMA_VERSION = "1.1.0"
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).resolve()
@@ -163,6 +164,16 @@ class PersonalBridgeDB:
     def _init_schema(self) -> None:
         with self._lock:
             self._con.executescript(_BRIDGE_DDL)
+            # Additive migration for DB III files created before the dangling
+            # review workflow existed (schema 1.0.0 -> 1.1.0). `CREATE TABLE IF
+            # NOT EXISTS` is a no-op on an existing file, so the column and its
+            # index are added here instead of inside the DDL script.
+            columns = {str(row["name"]) for row in self._con.execute("PRAGMA table_info(bridge_sessions)").fetchall()}
+            if "dangling_at" not in columns:
+                self._con.execute("ALTER TABLE bridge_sessions ADD COLUMN dangling_at TEXT")
+            self._con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bridge_sessions_dangling ON bridge_sessions(dangling_at)"
+            )
             now = _utcnow_iso()
             self._con.execute(
                 """
@@ -306,6 +317,7 @@ class PersonalBridgeDB:
                 (session_uid,),
             ).fetchall()
             mappings = [FacetBinding(**dict(m)) for m in mrows]
+            dangling_raw = row["dangling_at"] if "dangling_at" in row.keys() else None
             return SessionRecord(
                 session_uid=str(row["session_uid"]),
                 source_client=str(row["source_client"]),
@@ -319,6 +331,7 @@ class PersonalBridgeDB:
                 imported_at=str(row["imported_at"]),
                 metadata=json.loads(row["metadata_json"] or "{}"),
                 mappings=mappings,
+                dangling_at=str(dangling_raw) if dangling_raw else None,
             )
 
     def list_sessions(self, limit: int = 50, source_client: Optional[str] = None) -> List[SessionRecord]:
@@ -340,6 +353,268 @@ class PersonalBridgeDB:
                     (limit,),
                 ).fetchall()
             return [s for r in rows if (s := self.get_session(str(r["session_uid"]))) is not None]
+
+    # ---- Session lifecycle: delete, dangling review, reconcile ----
+
+    def _find_session_uid(self, source_client: str, external_session_id: str) -> Optional[str]:
+        """Resolve one session by its client identity, including R4 alias reconnections.
+
+        A fingerprint-reconnected session keeps the identity of the client that
+        created it; the newer client id only lives in `metadata.client_aliases`.
+        Deleting by the alias (which is what an event hook receives) therefore
+        needs a second, metadata-aware pass.
+        """
+        with self._lock:
+            row = self._con.execute(
+                """
+                SELECT session_uid FROM bridge_sessions
+                WHERE source_client = ? AND external_session_id = ?
+                """,
+                (source_client, external_session_id),
+            ).fetchone()
+            if row is not None:
+                return str(row["session_uid"])
+            for alias_row in self._con.execute("SELECT session_uid, metadata_json FROM bridge_sessions").fetchall():
+                try:
+                    meta = json.loads(alias_row["metadata_json"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                for alias in meta.get("client_aliases") or []:
+                    if not isinstance(alias, dict):
+                        continue
+                    if (
+                        alias.get("source_client") == source_client
+                        and alias.get("external_session_id") == external_session_id
+                    ):
+                        return str(alias_row["session_uid"])
+        return None
+
+    def delete_session(self, session_uid: str, *, reclaim_activation: bool = False) -> Dict[str, Any]:
+        """Delete one DB III session plus its facet mappings (idempotent).
+
+        `bridge_mappings` also carries `ON DELETE CASCADE`, but the rows are
+        removed explicitly here so the caller gets an exact removal count.
+        Activation is only reclaimed for nodes that no remaining mapping still
+        references, so a concept touched by other sessions keeps its ledger row.
+        """
+        with self._lock:
+            row = self._con.execute(
+                "SELECT session_uid, source_client, external_session_id FROM bridge_sessions WHERE session_uid = ?",
+                (session_uid,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "deleted": False,
+                    "session_uid": session_uid,
+                    "source_client": None,
+                    "external_session_id": None,
+                    "mappings_removed": 0,
+                    "activation_reclaimed": 0,
+                }
+
+            node_ids = [
+                str(r["node_id"])
+                for r in self._con.execute(
+                    "SELECT DISTINCT node_id FROM bridge_mappings WHERE session_uid = ?",
+                    (session_uid,),
+                ).fetchall()
+            ]
+            cursor_mappings = self._con.execute(
+                "DELETE FROM bridge_mappings WHERE session_uid = ?", (session_uid,)
+            )
+            mappings_removed = max(int(cursor_mappings.rowcount or 0), 0)
+            cursor_session = self._con.execute(
+                "DELETE FROM bridge_sessions WHERE session_uid = ?", (session_uid,)
+            )
+            deleted = bool(cursor_session.rowcount and cursor_session.rowcount > 0)
+
+            activation_reclaimed = 0
+            if reclaim_activation:
+                for node_id in node_ids:
+                    still_used = self._con.execute(
+                        "SELECT 1 FROM bridge_mappings WHERE node_id = ? LIMIT 1", (node_id,)
+                    ).fetchone()
+                    if still_used is not None:
+                        continue
+                    cursor_activation = self._con.execute(
+                        "DELETE FROM bridge_node_activation WHERE node_id = ?", (node_id,)
+                    )
+                    activation_reclaimed += max(int(cursor_activation.rowcount or 0), 0)
+
+            self._con.commit()
+            return {
+                "deleted": deleted,
+                "session_uid": str(row["session_uid"]),
+                "source_client": str(row["source_client"]),
+                "external_session_id": str(row["external_session_id"]),
+                "mappings_removed": mappings_removed,
+                "activation_reclaimed": activation_reclaimed,
+            }
+
+    def delete_session_by_external(
+        self,
+        source_client: str,
+        external_session_id: str,
+        *,
+        reclaim_activation: bool = False,
+    ) -> Dict[str, Any]:
+        """Delete the session owned by `(source_client, external_session_id)`; idempotent on miss."""
+        session_uid = self._find_session_uid(source_client, external_session_id)
+        if session_uid is None:
+            return {
+                "deleted": False,
+                "session_uid": None,
+                "source_client": source_client,
+                "external_session_id": external_session_id,
+                "mappings_removed": 0,
+                "activation_reclaimed": 0,
+            }
+        return self.delete_session(session_uid, reclaim_activation=reclaim_activation)
+
+    def mark_dangling_by_external(self, source_client: str, external_session_ids: List[str]) -> Dict[str, Any]:
+        """Mark sessions whose source conversation the client reports as deleted.
+
+        Marking never frees the ledger: the mappings stay reviewable until a
+        human (or an explicit purge call) decides.
+        """
+        now = _utcnow_iso()
+        marked: List[str] = []
+        already: List[str] = []
+        unknown: List[str] = []
+        with self._lock:
+            for external_session_id in external_session_ids:
+                session_uid = self._find_session_uid(source_client, external_session_id)
+                if session_uid is None:
+                    unknown.append(external_session_id)
+                    continue
+                row = self._con.execute(
+                    "SELECT dangling_at FROM bridge_sessions WHERE session_uid = ?", (session_uid,)
+                ).fetchone()
+                if row is not None and row["dangling_at"]:
+                    already.append(session_uid)
+                    continue
+                self._con.execute(
+                    "UPDATE bridge_sessions SET dangling_at = ? WHERE session_uid = ?", (now, session_uid)
+                )
+                marked.append(session_uid)
+            self._con.commit()
+        return {
+            "source_client": source_client,
+            "marked": len(marked),
+            "already_dangling": len(already),
+            "unknown": len(unknown),
+            "session_uids": marked,
+            "unknown_external_session_ids": unknown,
+        }
+
+    def clear_dangling(self, session_uid: str) -> bool:
+        """Un-mark a session (the conversation is reachable again)."""
+        with self._lock:
+            cursor = self._con.execute(
+                "UPDATE bridge_sessions SET dangling_at = NULL WHERE session_uid = ? AND dangling_at IS NOT NULL",
+                (session_uid,),
+            )
+            self._con.commit()
+            return bool(cursor.rowcount and cursor.rowcount > 0)
+
+    def list_dangling_sessions(
+        self, source_client: Optional[str] = None, limit: int = 200
+    ) -> List[SessionRecord]:
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            if source_client:
+                rows = self._con.execute(
+                    """
+                    SELECT session_uid FROM bridge_sessions
+                    WHERE dangling_at IS NOT NULL AND source_client = ?
+                    ORDER BY dangling_at DESC
+                    LIMIT ?
+                    """,
+                    (source_client, limit),
+                ).fetchall()
+            else:
+                rows = self._con.execute(
+                    """
+                    SELECT session_uid FROM bridge_sessions
+                    WHERE dangling_at IS NOT NULL
+                    ORDER BY dangling_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [s for r in rows if (s := self.get_session(str(r["session_uid"]))) is not None]
+
+    def reconcile_dangling(
+        self,
+        source_client: str,
+        known_external_ids: List[str],
+        *,
+        mark: bool = True,
+    ) -> Dict[str, Any]:
+        """Diff DB III against the client's current conversation ids.
+
+        Used to repair records that predate the `chat.deleted` event hook, and to
+        self-heal after an event was dropped while kos-engine was down. Only the
+        named client's sessions are considered; other clients keep their ledger.
+        """
+        known = {str(item) for item in known_external_ids}
+        orphan_uids: List[str] = []
+        newly_marked = 0
+        with self._lock:
+            rows = self._con.execute(
+                "SELECT session_uid, external_session_id, dangling_at FROM bridge_sessions WHERE source_client = ?",
+                (source_client,),
+            ).fetchall()
+            for row in rows:
+                if str(row["external_session_id"]) in known:
+                    continue
+                orphan_uids.append(str(row["session_uid"]))
+                if mark and not row["dangling_at"]:
+                    self._con.execute(
+                        "UPDATE bridge_sessions SET dangling_at = ? WHERE session_uid = ?",
+                        (_utcnow_iso(), str(row["session_uid"])),
+                    )
+                    newly_marked += 1
+            self._con.commit()
+        return {
+            "source_client": source_client,
+            "scanned": len(rows),
+            "known": len(known),
+            "orphans": orphan_uids,
+            "newly_marked": newly_marked,
+        }
+
+    def purge_dangling(
+        self, source_client: Optional[str] = None, *, reclaim_activation: bool = False
+    ) -> Dict[str, Any]:
+        """Delete every dangling session (optionally scoped to one client)."""
+        dangling = self.list_dangling_sessions(source_client=source_client, limit=500)
+        removed: List[Dict[str, Any]] = []
+        for session in dangling:
+            removed.append(self.delete_session(session.session_uid, reclaim_activation=reclaim_activation))
+        return {
+            "purged": sum(1 for item in removed if item.get("deleted")),
+            "mappings_removed": sum(int(item.get("mappings_removed") or 0) for item in removed),
+            "activation_reclaimed": sum(int(item.get("activation_reclaimed") or 0) for item in removed),
+            "sessions": removed,
+        }
+
+    def reclaim_orphan_activations(self) -> int:
+        """Drop activation rows no mapping references any more.
+
+        Single-session deletes keep activation by default (a concept touched by
+        other sessions must survive). This pass cleans up whatever those deletes
+        left behind, without touching a node that still has a mapping.
+        """
+        with self._lock:
+            cursor = self._con.execute(
+                """
+                DELETE FROM bridge_node_activation
+                WHERE node_id NOT IN (SELECT DISTINCT node_id FROM bridge_mappings)
+                """
+            )
+            self._con.commit()
+            return max(int(cursor.rowcount or 0), 0)
 
     def add_mappings(self, session_uid: str, bindings: List[FacetBinding], *, half_life_days: float = 14.0) -> List[FacetBinding]:
         now = _utcnow_iso()

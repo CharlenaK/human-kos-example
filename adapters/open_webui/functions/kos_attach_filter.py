@@ -9,14 +9,72 @@ description: Zero-fork Open WebUI v0.13.4 Filter Function that intercepts /attac
 from __future__ import annotations
 
 import re
+import time
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 from pydantic import BaseModel, Field
 
 _ATTACH_CONFIRM_RE = re.compile(r"^/attach\s+confirm\s+(.+)$", re.IGNORECASE | re.DOTALL)
+_ATTACH_GC_RE = re.compile(r"^/attach\s+gc(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _ATTACH_PROPOSE_RE = re.compile(r"^/attach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _FACET_ORDER = ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE")
+
+# Appended to every system message on the deterministic /attach gc paths. A Filter's
+# inlet runs BEFORE the model, so any tool result the model can fetch already reflects
+# the finished operation; without this note models read "stats unchanged" as "nothing
+# happened" and contradict the visible plugin output (observed in live testing).
+_GC_AUTHORITY_NOTE = (
+    "该动作已由插件在本次模型调用之前执行完毕（Filter 的 inlet 先于模型运行）。"
+    "你现在能查到的任何统计或清单都已经是执行后的状态，因此不要调用工具去“核对”，"
+    "不要否认、质疑或改写该结果；请只用一句话向用户确认，不要复述数字。"
+)
+
+
+# The plugin output of the current `/attach gc` turn, keyed by chat id. `inlet` runs
+# before the model and `outlet` after it; this is how the outlet knows what the plugin
+# already told the user, so it can make the assistant bubble deterministic.
+_GC_PENDING: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
+_GC_PENDING_TTL_SECONDS = 15 * 60
+_GC_PENDING_MAX = 32
+
+# Appended to the deterministic assistant bubble on `/attach gc` turns.
+_GC_OVERRIDE_SUFFIX = (
+    "（本回合的命令由 Human KOS 插件在生成之前确定性执行，模型未参与判定，"
+    "以上插件输出即为本次操作的唯一结论。）"
+)
+
+
+def _remember_gc_text(chat_id: str, text: str) -> None:
+    now = time.time()
+    _GC_PENDING[chat_id] = (now, text)
+    while len(_GC_PENDING) > _GC_PENDING_MAX:
+        _GC_PENDING.popitem(last=False)
+
+
+def _take_gc_text(chat_id: str) -> Optional[str]:
+    item = _GC_PENDING.pop(chat_id, None)
+    if not item:
+        return None
+    recorded_at, text = item
+    if time.time() - recorded_at > _GC_PENDING_TTL_SECONDS:
+        return None
+    return text
+
+
+def _strip_model_tools(body: Dict[str, Any]) -> None:
+    """Remove every tool surface from one request so the model cannot self-verify.
+
+    `/attach gc` runs entirely inside `inlet`, before the model. Live testing showed
+    the model then calling `kos_get_meta`, reading the *post-operation* stats and
+    announcing "nothing was deleted" — contradicting the plugin. A system-message
+    hint did not stop it. A deterministic command needs no tools, so the turn runs
+    tool-free.
+    """
+    for key in ("tool_ids", "tools", "tool_servers"):
+        if key in body:
+            body[key] = [] if isinstance(body[key], list) else None
 
 
 def _extract_last_user_text(messages: List[Dict[str, Any]]) -> str:
@@ -134,15 +192,29 @@ class Filter:
         if emitter is not None:
             await emitter({"type": "status", "data": {"description": description, "done": done}})
 
-    async def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _emit_message(
+        self,
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        content: str,
+    ) -> None:
+        """Append content the operator must see regardless of what the model chooses to say.
+
+        A system message alone is invisible in the chat transcript, so a model that
+        ignores it would hide a pending-deletion list. Same pattern as the Explore
+        Action card (D-10).
+        """
+        if emitter is not None:
+            await emitter({"type": "message", "data": {"content": "\n\n" + content}})
+
+    async def _request_json(self, method: str, path: str, **kwargs: Any) -> Any:
         base = self.valves.kos_api_url.rstrip("/")
         url = f"{base}{path}"
         try:
             if self._injected_client is not None:
-                resp = await self._injected_client.post(url, json=payload)
+                resp = await self._injected_client.request(method, url, **kwargs)
             else:
                 async with httpx.AsyncClient(timeout=self.valves.timeout_seconds) as client:
-                    resp = await client.post(url, json=payload)
+                    resp = await client.request(method, url, **kwargs)
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
@@ -155,6 +227,251 @@ class Filter:
                 "如果 Open WebUI 运行在 Docker 里，请把 Valves 的 kos_api_url 改成 "
                 "http://host.docker.internal:8787"
             ) from exc
+
+    async def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._request_json("POST", path, json=payload)
+
+    async def _handle_gc(
+        self,
+        args: str,
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        messages: List[Dict[str, Any]],
+        chat_id: str = "",
+        user: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Deterministic dangling-session review, scan and cleanup.
+
+        Nothing is deleted on the listing pass: the operator sees exactly which
+        DB III sessions lost their source conversation and confirms explicitly.
+        `scan` covers the events that never arrived (kos-engine down at delete
+        time): it diffs DB III against the user's live chat ids and only *marks*.
+        """
+
+        async def publish(text: str) -> None:
+            if chat_id:
+                _remember_gc_text(chat_id, text)
+            await self._emit_message(emitter, text)
+
+        tokens = [tok for tok in re.split(r"[\s,，;；]+", (args or "").strip()) if tok]
+        action = tokens[0].lower() if tokens else ""
+        if action in {"scan", "rescan", "扫描", "对账"}:
+            await self._handle_gc_scan(user, emitter, messages, publish)
+            return
+
+        confirming = action in {"confirm", "确认", "--confirm"}
+        if not confirming:
+            rows = await self._request_json(
+                "GET",
+                "/v1/bridge/sessions/dangling",
+                params={"source_client": "open_webui", "limit": 100},
+            )
+            if not rows:
+                empty_note = (
+                    "DB III 当前没有待清理记录：本 Client 未报告任何已删除会话。"
+                    "若刚刚删过会话，请确认 Event 函数 `Chat Delete Sync` 已启用。"
+                )
+                messages.insert(0, {"role": "system", "content": f"[Human KOS /attach gc] {empty_note}"})
+                await publish(f"**Human KOS 插件输出（非模型生成）**\n\n{empty_note}")
+                await self._emit_status(emitter, "DB III 无待清理记录", done=True)
+                return
+            lines = ["[Human KOS /attach gc 待清理清单（源会话已从 Open WebUI 删除）]", ""]
+            for row in rows[:30]:
+                lines.append(
+                    f"- `{row.get('session_uid')}` {row.get('title', '')}"
+                    f"（{len(row.get('mappings') or [])} 个锚点，标记于 {row.get('dangling_at') or '未知'}）"
+                )
+            lines.extend(
+                [
+                    "",
+                    "确认清理请输入 `/attach gc confirm all`（全部），或 `/attach gc confirm <session_uid> ...`（逐条）。",
+                    "在确认之前不会删除任何数据。",
+                ]
+            )
+            checklist = "\n".join(lines)
+            messages.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": (
+                        "[Human KOS /attach gc] 以下清单由插件直接生成并已执行完毕；"
+                        "模型不应否认、不应重复调用工具，请只用一句话确认给用户。\n\n" + checklist
+                    ),
+                },
+            )
+            # Always visible in the transcript, even when the model ignores the system message.
+            await publish("**Human KOS 插件输出（非模型生成）**\n\n" + checklist)
+            await self._emit_status(emitter, f"发现 {len(rows)} 条待清理会话（未删除）", done=True)
+            return
+
+        targets = tokens[1:]
+        if not targets:
+            note = "未指定要清理的 session_uid，本次没有删除任何数据。请使用 `/attach gc confirm all` 或 `/attach gc confirm <session_uid>`。"
+            messages.insert(0, {"role": "system", "content": f"[Human KOS /attach gc] {note}"})
+            await publish(f"**Human KOS 插件输出（非模型生成）**\n\n{note}")
+            await self._emit_status(emitter, "请指定要清理的 session_uid，或使用 `all`", done=True)
+            return
+
+        if len(targets) == 1 and targets[0].lower() in {"all", "全部"}:
+            result = await self._post_json(
+                "/v1/bridge/sessions/purge",
+                {"source_client": "open_webui", "reclaim_activation": True},
+            )
+            messages.insert(
+                0,
+                {
+                    "role": "system",
+                    "content": (
+                        f"[Human KOS /attach gc] 已清理 {result.get('purged', 0)} 条 dangling 会话，"
+                        f"回收 {result.get('mappings_removed', 0)} 条锚点。\n\n" + _GC_AUTHORITY_NOTE
+                    ),
+                },
+            )
+            await publish(
+                "**Human KOS 插件输出（非模型生成）**\n\n"
+                f"**已清理 {result.get('purged', 0)} 条 dangling 会话**，回收 "
+                f"{result.get('mappings_removed', 0)} 条锚点、{result.get('activation_reclaimed', 0)} 个独占激活。"
+            )
+            await self._emit_status(emitter, f"已清理 {result.get('purged', 0)} 条待清理会话", done=True)
+            return
+
+        removed = 0
+        mappings_removed = 0
+        for uid in targets:
+            if not re.fullmatch(r"sess_[A-Za-z0-9]+", uid):
+                continue
+            res = await self._request_json(
+                "DELETE",
+                f"/v1/bridge/sessions/{uid}",
+                params={"reclaim_activation": "true"},
+            )
+            removed += 1 if res.get("deleted") else 0
+            mappings_removed += int(res.get("mappings_removed") or 0)
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": (
+                    f"[Human KOS /attach gc] 已删除 {removed} 条会话，回收 {mappings_removed} 条锚点。\n\n"
+                    + _GC_AUTHORITY_NOTE
+                ),
+            },
+        )
+        await publish(
+            "**Human KOS 插件输出（非模型生成）**\n\n"
+            f"**已删除 {removed} 条会话**，回收 {mappings_removed} 条锚点。"
+        )
+        await self._emit_status(emitter, f"已删除 {removed} 条会话", done=True)
+
+    async def _handle_gc_scan(
+        self,
+        user: Optional[Dict[str, Any]],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        messages: List[Dict[str, Any]],
+        publish: Callable[[str], Awaitable[None]],
+    ) -> None:
+        """Mark DB III rows whose chat is gone but whose event never arrived.
+
+        `chat.deleted` is fire-and-forget and swallowed on error, so a chat deleted
+        while kos-engine is down leaves a session that never becomes dangling and
+        therefore never shows up in `/attach gc`. This pass diffs DB III against
+        the user's live chat ids and only *marks* — deleting stays behind the
+        existing `confirm` step.
+        """
+        known = await self._known_chat_ids(user)
+        if known is None:
+            note = (
+                "无法读取本用户的 Open WebUI 会话列表，因此不能判断哪些会话已经消失；"
+                "本次没有修改任何记录。`/attach gc` 仍可列出已被事件标记的条目；"
+                "如需手工对账，可调用 `POST /v1/bridge/sessions/reconcile`。"
+            )
+            messages.insert(0, {"role": "system", "content": f"[Human KOS /attach gc scan] {note}"})
+            await publish(f"**Human KOS 插件输出（非模型生成）**\n\n{note}")
+            await self._emit_status(emitter, "无法读取会话列表，未做标记", done=True)
+            return
+
+        result = await self._post_json(
+            "/v1/bridge/sessions/reconcile",
+            {
+                "source_client": "open_webui",
+                "known_external_ids": sorted(known),
+                "mark_dangling": True,
+                "commit": False,
+            },
+        )
+        scanned = int(result.get("scanned") or 0)
+        marked = int(result.get("newly_marked") or 0)
+        orphans = list(result.get("orphans") or [])
+
+        lines = [
+            "[Human KOS /attach gc scan 对账结果]",
+            f"- DB III 中本 Client 会话：{scanned} 条",
+            f"- Open WebUI 现存会话：{len(known)} 条",
+            f"- 本次新增标记：{marked} 条",
+        ]
+        if orphans:
+            lines.append("")
+            lines.append("已标记为「源会话已删除」（未删除，需人工确认）：")
+            for uid in orphans[:10]:
+                lines.append(f"- `{uid}`")
+            if len(orphans) > 10:
+                lines.append(f"- …另有 {len(orphans) - 10} 条")
+            lines.append("")
+            lines.append("现在可以输入 `/attach gc` 查看清单，再用 `/attach gc confirm …` 清理。")
+        else:
+            lines.append("")
+            lines.append("DB III 与 Open WebUI 会话列表一致，没有漏标记录。")
+        report = "\n".join(lines)
+
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": (
+                    "[Human KOS /attach gc] 对账由插件直接完成（只标记、不删除）。\n\n"
+                    + report
+                    + "\n\n"
+                    + _GC_AUTHORITY_NOTE
+                ),
+            },
+        )
+        await publish("**Human KOS 插件输出（非模型生成）**\n\n" + report)
+        await self._emit_status(emitter, f"对账完成：新增标记 {marked} 条", done=True)
+
+    async def _known_chat_ids(
+        self, user: Optional[Dict[str, Any]]
+    ) -> Optional[set]:
+        """Every chat id owned by the user, or None when the host APIs are unavailable.
+
+        Runs inside Open WebUI, so the ORM is imported directly instead of calling
+        back over HTTP (no token, no loopback, no extra port). Archived chats count
+        as alive: archiving does not delete the record. Returning None rather than
+        an empty set keeps a read failure from being mistaken for "all deleted".
+        """
+        if not isinstance(user, dict) or not user.get("id"):
+            return None
+        try:
+            from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+        except Exception:
+            return None
+
+        ids: set = set()
+        page = 100
+        skip = 0
+        try:
+            while skip < 20000:
+                rows = await Chats.get_chat_list_by_user_id(
+                    user["id"], include_archived=True, skip=skip, limit=page
+                )
+                for row in rows:
+                    chat_id = str(getattr(row, "id", "") or "")
+                    if chat_id:
+                        ids.add(chat_id)
+                if len(rows) < page:
+                    break
+                skip += page
+        except Exception:
+            return None
+        return ids
 
     async def inlet(
         self,
@@ -177,7 +494,21 @@ class Filter:
                 await self._emit_status(__event_emitter__, "未解析到有效的 FACET:node_id 绑定项", done=True)
                 return body
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
-            title = str(body.get("metadata", {}).get("title") or user_text[:60])
+            title = str(body.get("metadata", {}).get("title") or "").strip()
+            if not title or title.lower().startswith("/attach"):
+                # The chat title is often still unset when the confirm command is the
+                # first message, so fall back to the first real question instead of
+                # storing the raw command as the DB III title.
+                title = next(
+                    (
+                        str(m.get("content", "")).strip()[:60]
+                        for m in messages
+                        if m.get("role") == "user"
+                        and isinstance(m.get("content"), str)
+                        and not str(m.get("content", "")).lstrip().lower().startswith("/attach")
+                    ),
+                    "未命名挂载会话",
+                )
             transcript = "\n".join(
                 f"[{m.get('role', 'user')}] {m.get('content', '')}"
                 for m in messages
@@ -205,6 +536,15 @@ class Filter:
             )
             messages.insert(0, {"role": "system", "content": summary_note})
             await self._emit_status(__event_emitter__, f"已挂载 {len(applied)} 个五维锚点至 DB III", done=True)
+            return body
+
+        m_gc = _ATTACH_GC_RE.match(user_text)
+        if m_gc:
+            chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
+            await self._handle_gc(m_gc.group(1) or "", __event_emitter__, messages, chat_id, __user__)
+            # Deterministic turn: no tools, so the model cannot "verify" the result
+            # against post-operation counters and contradict the plugin.
+            _strip_model_tools(body)
             return body
 
         m_propose = _ATTACH_PROPOSE_RE.match(user_text)
@@ -242,4 +582,43 @@ class Filter:
         __user__: Optional[Dict[str, Any]] = None,
         __event_emitter__: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
+        """Make the assistant bubble deterministic on `/attach gc` turns.
+
+        The command is executed by this filter in `inlet`, before the model runs.
+        Live testing with a real model showed that no prompt hint makes it accept a
+        side effect it did not perform: it re-reads `bridge_stats` (already
+        post-operation), calls it "unchanged", and announces that nothing was
+        deleted. The model's prose is therefore discarded for this turn and the
+        bubble is rebuilt from the plugin's own output. Open WebUI persists outlet
+        changes and pushes them to the client as a `chat:outlet` event.
+        """
+        messages = body.get("messages")
+        chat_id = str(body.get("chat_id") or "")
+        if not chat_id or not isinstance(messages, list) or not messages:
+            return body
+
+        plugin_text = _take_gc_text(chat_id)
+        if not plugin_text:
+            return body
+
+        text = f"{plugin_text}\n\n{_GC_OVERRIDE_SUFFIX}"
+        for msg in reversed(messages):
+            if msg.get("role") == "assistant":
+                msg["content"] = text
+                msg.pop("tool_calls", None)
+                # 0.13.x renders the structured `output` parts, not `content`; leaving the
+                # model's parts in place would keep the contradiction on screen even
+                # though the stored `content` is deterministic.
+                if isinstance(msg.get("output"), list) and msg["output"]:
+                    tail = msg["output"][-1]
+                    msg["output"] = [
+                        {
+                            "type": "message",
+                            "id": (tail.get("id") if isinstance(tail, dict) else None) or "msg_kos_gc",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}],
+                        }
+                    ]
+                break
         return body
