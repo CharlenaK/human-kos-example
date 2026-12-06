@@ -2,6 +2,7 @@ import "./styles/app.css";
 import { ALL_FACETS, FACET_LABELS, type FacetType, type LicenseBoundary, kosApi } from "./api";
 import { installDiagnostics } from "./diagnostics";
 import { KnowledgeWorldMap } from "./mapView";
+import { connectMcpHost } from "./mcpHost";
 import { initWorkbench } from "./workbenchView";
 
 declare global {
@@ -95,6 +96,22 @@ async function bootstrap(): Promise<void> {
     },
   );
   installDiagnostics(map);
+
+  // MCP Apps guest handshake (BUG-01). Open WebUI mounts this page in a sandboxed
+  // `srcdoc` iframe and waits 30 s for `ui/initialize`; without it the host prints
+  // "App did not initialize" above a map that is rendering and fetching perfectly well.
+  // Standalone `/map` has no parent frame, where the handshake is a no-op by design.
+  connectMcpHost({
+    appName: "human-kos-map",
+    appVersion: "0.1.0",
+    // The host is authoritative about its own theme, and it re-announces it on change.
+    onHostContext: (ctx) => {
+      if (ctx.theme !== "dark" && ctx.theme !== "light") return;
+      currentTheme = ctx.theme;
+      applyTheme(currentTheme);
+      map.refreshTheme();
+    },
+  });
 
   // Theme toggle + Open WebUI parent postMessage theme sync
   document.getElementById("theme-toggle-btn")?.addEventListener("click", () => {
