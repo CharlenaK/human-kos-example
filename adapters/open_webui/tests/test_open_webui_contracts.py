@@ -151,3 +151,174 @@ async def test_open_webui_filter_and_action_end_to_end(tmp_path: Path) -> None:
     finally:
         bridge.close()
         ws.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_delete_event_then_attach_gc(tmp_path: Path) -> None:
+    """Event Function (chat.deleted) + deterministic /attach gc against the live ASGI app.
+
+    Mirrors Open WebUI v0.13.4 `events.py:1216-1234` (handler receives the event
+    dict plus `__event_name__`) and `chats.py:1798-1805` (published after commit).
+    """
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            filter_mod = _load_module(ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_gc")
+            event_mod = _load_module(
+                ADAPTER_DIR / "functions" / "kos_chat_delete_sync.py", "kos_chat_delete_sync"
+            )
+
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            filt = filter_mod.Filter(http_client=client)
+            proc_node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+            chat_id = "owui-evt-1"
+            await filt.inlet(
+                {
+                    "chat_id": chat_id,
+                    "metadata": {"title": "事件同步会话"},
+                    "messages": [{"role": "user", "content": f"/attach confirm PROCESS:{proc_node.node_id}"}],
+                },
+                __event_emitter__=emitter,
+            )
+            assert bridge.get_stats()["sessions"] == 1
+            assert bridge.get_stats()["mappings"] == 1
+
+            # 1. Open WebUI publishes chat.deleted -> session becomes dangling, ledger kept
+            ev = event_mod.Event(http_client=client)
+            await ev.event(
+                event={"event": "chat.deleted", "subject": {"type": "chat", "id": chat_id}},
+                __event_name__="chat.deleted",
+            )
+            dangling = bridge.list_dangling_sessions()
+            assert len(dangling) == 1
+            assert dangling[0].external_session_id == chat_id
+            assert dangling[0].dangling_at is not None
+            assert bridge.get_stats()["sessions"] == 1
+
+            # 2. /attach gc only lists; nothing is deleted before explicit confirmation
+            out_list = await filt.inlet(
+                {
+                    "chat_id": chat_id,
+                    "tool_ids": ["server:mcp:human-kos-engine"],
+                    "tools": [{"type": "function", "function": {"name": "kos_get_meta"}}],
+                    "messages": [{"role": "user", "content": "/attach gc"}],
+                },
+                __event_emitter__=emitter,
+            )
+            assert "待清理清单" in out_list["messages"][0]["content"]
+            # Deterministic turn: the model gets no tool surface to "verify" against.
+            assert out_list["tool_ids"] == []
+            assert out_list["tools"] == []
+            assert bridge.get_stats()["sessions"] == 1
+
+            # 3. /attach gc confirm all purges the dangling session and its mappings
+            out_confirm = await filt.inlet(
+                {"chat_id": chat_id, "messages": [{"role": "user", "content": "/attach gc confirm all"}]},
+                __event_emitter__=emitter,
+            )
+            assert "已清理" in out_confirm["messages"][0]["content"]
+            assert bridge.get_stats()["sessions"] == 0
+            assert bridge.get_stats()["mappings"] == 0
+
+            # 4. outlet rebuilds the visible bubble: 0.13.4 renders `output`, not `content`
+            outlet_body = {
+                "chat_id": chat_id,
+                "messages": [
+                    {"id": "u1", "role": "user", "content": "/attach gc confirm all"},
+                    {
+                        "id": "a1",
+                        "role": "assistant",
+                        "content": "\n\n**Human KOS 插件输出（非模型生成）**\n\n已清理 1 条 dangling 会话，回收 1 条锚点。",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "msg_1",
+                                "status": "completed",
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": "我无法确认清理已执行，bridge_stats 没有变化。",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+            out = await filt.outlet(outlet_body, __event_emitter__=emitter)
+            assistant = out["messages"][-1]
+            assert "已清理" in assistant["content"]
+            assert "无法确认" not in assistant["content"]
+            assert len(assistant["output"]) == 1
+            assert "无法确认" not in assistant["output"][0]["content"][0]["text"]
+            assert "已清理" in assistant["output"][0]["content"][0]["text"]
+    finally:
+        bridge.close()
+        ws.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_delete_sync_purge_policy_and_deleted_all(tmp_path: Path) -> None:
+    """Valve `purge` deletes immediately; `chat.deleted_all` bulk-purges one client only."""
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            filter_mod = _load_module(ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_purge")
+            event_mod = _load_module(
+                ADAPTER_DIR / "functions" / "kos_chat_delete_sync.py", "kos_chat_delete_sync_purge"
+            )
+            filt = filter_mod.Filter(http_client=client)
+            node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+
+            for chat in ("owui-p1", "owui-p2", "cherry-p1"):
+                client_name = "open_webui" if chat.startswith("owui") else "cherry_studio"
+                await client.post(
+                    "/v1/bridge/attach/confirm",
+                    json={
+                        "session": {
+                            "source_client": client_name,
+                            "external_session_id": chat,
+                            "title": f"会话 {chat}",
+                            "content_text": f"正文 {chat}",
+                        },
+                        "bindings": [{"facet_type": "PROCESS", "node_id": node.node_id, "confidence": 0.9}],
+                    },
+                )
+            assert bridge.get_stats()["sessions"] == 3
+            del filt
+
+            ev = event_mod.Event(http_client=client)
+            ev.valves = ev.Valves(on_chat_deleted="purge")
+
+            # 3a. purge policy deletes the matching DB III row immediately
+            await ev.event(
+                event={"event": "chat.deleted", "subject": {"type": "chat", "id": "owui-p1"}},
+                __event_name__="chat.deleted",
+            )
+            remaining = {s.external_session_id for s in bridge.list_sessions()}
+            assert remaining == {"owui-p2", "cherry-p1"}
+
+            # 3b. mark mode is the default for the bulk event, so nothing is silently lost
+            await ev.event(event={"event": "chat.deleted_all"}, __event_name__="chat.deleted_all")
+            assert bridge.get_stats()["sessions"] == 2
+
+            # 3c. explicit bulk purge only touches the named client
+            ev.valves = ev.Valves(on_chat_deleted_all="purge")
+            await ev.event(event={"event": "chat.deleted_all"}, __event_name__="chat.deleted_all")
+            remaining = {s.external_session_id for s in bridge.list_sessions()}
+            assert remaining == {"cherry-p1"}
+    finally:
+        bridge.close()
+        ws.close()
+

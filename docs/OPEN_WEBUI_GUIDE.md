@@ -154,21 +154,23 @@ uv run kos-engine mcp --transport streamable-http --port 8788 ^
 
 ---
 
-## 4. 装两个聊天插件（Filter + Action）
+## 4. 装三个插件（Filter + Action + Event）
 
 ### 4.1 装在哪
 
 Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → 函数**。
 
-点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面两个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
+点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面三个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
 
 - `adapters/open_webui/functions/kos_attach_filter.py`
 - `adapters/open_webui/functions/kos_explore_action.py`
+- `adapters/open_webui/functions/kos_chat_delete_sync.py`
 
-保存后，列表里会出现两条：
+保存后，列表里会出现三条：
 
 - `Human KOS Five-Facet /attach Filter`（标签 `FILTER`）
 - `Human KOS Topological Explore Action`（标签 `ACTION`）
+- `Human KOS DB III Chat Delete Sync`（标签 `EVENT`）
 
 ### 4.2 启用，并挂到模型上
 
@@ -180,6 +182,8 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 
 > 三步缺一不可：开关决定「函数能不能跑」，模型里的「工具 / 筛选 / 操作」决定「哪个模型用它」。
 > 这一版 Open WebUI 的函数页没有「全局」开关，挂到模型上是唯一的图形化做法。
+>
+> **例外（Event 型）**：`Chat Delete Sync` 是事件函数，由上游事件总线按「所有已启用的 Event 函数」直接分发，**不需要也不应该挂到模型上**；只要开关打开，对所有会话删除都生效。
 
 ### 4.3 改 Valve（关键一步）
 
@@ -214,6 +218,37 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 3. 在消息里追加一段「沿边拓扑探索摘要」，并给出地图链接。
 
 > 小提醒：目前这版 Open WebUI 里，追加的内容有时要等你重新打开这条对话才显示；按钮点击后会先出现一行状态「沿边拓扑探索完成：N 节点 / M 条边」，以它为准。
+
+### 4.5 删了会话之后，DB III 怎么办
+
+DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂好的五维锚点。三个入口用来保持一致：
+
+1. **自动标记（推荐，默认）**：启用 `Chat Delete Sync` 后，删除会话会把它在 DB III 里标记为「源会话已删除」。数据还在，随时可以复核。把它的 `on_chat_deleted` Valve 改成 `purge` 则改为立即删除。
+2. **对话内对账**：输入
+
+   ```text
+   /attach gc
+   ```
+
+   会列出所有待清理会话（标题、锚点数、标记时间），**此时不会删任何东西**。确认后输入：
+
+   ```text
+   /attach gc confirm all
+   ```
+
+   或逐条：
+
+   ```text
+   /attach gc confirm sess_xxxxxxxxxxxxxxxx
+   ```
+
+   这条指令由 Filter 直接处理，不经过模型。**整轮的可见结论也只来自插件**：`inlet` 会剥掉当轮的工具，`outlet` 会用插件的输出覆盖模型的话术——实测中模型会拿着「操作之后」的计数宣布「什么都没删」，与插件输出冲突，所以不给它插话的机会。
+
+3. **控制台逐条删**：打开 <http://127.0.0.1:8787/map> → **映射工作台** → **已记录会话**，每条右侧有「删除」。第一次点击只是进入「确认删除」待命态并提示会影响几个锚点，再点一次才真正删除。
+
+> 事件是「删除之后」的通知，且 kos-engine 没启动时会被静默丢弃。所以停机期间删掉的会话，用 `POST /v1/bridge/sessions/reconcile` 补齐；注意 `/attach gc` 只列已被标记的 dangling，**没有「扫描漏标」入口**，修复后才会出现在清单里。
+
+> 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。
 
 ---
 
@@ -273,6 +308,9 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 | 地图 HUD 里「按需挂载」是空的 | 没放扩展包，或没放在核心库同级的 `human_kos_ext/` | 见 1.1 |
 | 模型说「没有找到这个工具」 | 模型没挂工具服务器 | 见 3.3 |
 | 点探索按钮后只看到一行状态、没看到卡片 | 这版 Open WebUI 的已知表现 | 重新打开这条对话即可看到完整卡片 |
+| 控制台点「删除」没反应 | 第一次点击只进入「确认删除」待命态 | 再点一次同一按钮 |
+| 删除或 `/attach gc` 报 404 / 405 | kos-engine 还是旧进程，没有新路由 | 用最新代码重启 `kos-engine serve` |
+| 删了会话，DB III 里还在 | Event 函数未启用，或当时 kos-engine 没在跑 | 启用 `Chat Delete Sync`；历史记录用 `/attach gc` 补 |
 
 ---
 

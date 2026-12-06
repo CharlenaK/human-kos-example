@@ -9,8 +9,9 @@
 
 | 文件 | 角色 | 对接 Open WebUI `v0.13.4` 原生扩展位 |
 | :--- | :--- | :--- |
-| [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 五维候选召回与 DB III 确认写回 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
+| [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 五维候选召回、DB III 确认写回、`/attach gc` 待清理对账 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
 | [`functions/kos_explore_action.py`](<functions/kos_explore_action.py>) | 一键沿边 2-hop 拓扑探索与 2D 地图跳转 | 管理员面板 → 函数（Action 按钮） |
+| [`functions/kos_chat_delete_sync.py`](<functions/kos_chat_delete_sync.py>) | 订阅 `chat.deleted` / `chat.deleted_all`，把客户端删除同步进 DB III | 管理员面板 → 函数（**Event**：粘贴即注册，启用后全局生效，无需挂模型） |
 | [`mcp/mcp_server_config.json`](<mcp/mcp_server_config.json>) | MCP Tools + MCP Apps（`ui://kos-engine/map`）字段对照表 | 管理员面板 → 设置 → 扩展功能 → 外部工具服务器 |
 | [`automations/serendipity_rrule.json`](<automations/serendipity_rrule.json>) | RRULE 定时受控漫游简报模板 | 自动化任务 |
 
@@ -34,7 +35,7 @@
 
 3. **在 Open WebUI 加连接**：管理员面板 → 设置 → 扩展功能 → 外部工具服务器 → 添加连接 → 类型选 **MCP 流式 HTTP**，认证方式选 **无身份验证**。URL 用 `http://127.0.0.1:8788/mcp`（Docker 部署用 `http://host.docker.internal:8788/mcp`）。
 
-4. **导入两个 Function**：管理员面板 → 函数 → 创建 → 粘贴（或「从链接导入」）两个 `.py` 文件，并打开「已启用」。
+4. **导入三个 Function**：管理员面板 → 函数 → 创建 → 粘贴（或「从链接导入」）三个 `.py` 文件，并打开「已启用」。其中 `kos_chat_delete_sync.py` 是 **Event** 型：粘贴后自动识别，启用即对所有用户生效，不需要挂到模型上。
 
 5. **把它们挂到模型上**：工作空间 → 模型 → 创建 → 基础模型选你常用的那个，然后在同一个页面里选上 **工具** = `Human KOS Engine`、**筛选** = `/attach Filter`、**操作** = `Topological Explore Action`，保存。之后选这个模型聊天即可。
 
@@ -48,3 +49,31 @@
 - 勾选确认后输入 `/attach confirm DOMAIN:oa:T10001 PROCESS:ccs:10010147` → 经 L1 校验后写入独立可写 DB III（`personal_bridge.sqlite`）；
 - 点消息工具栏的 **Human KOS Topological Explore Action** → 沿边 2-hop 展开，并在消息里追加「沿边拓扑探索摘要」；
 - 让模型调用 MCP 工具 `kos_open_map` → 在 Open WebUI 并行 Tab / MCP App 沙箱 iframe 中渲染交互式 2D 知识世界地图（点击节点可回调 `openwebui.sendMessage()` 发起新探索）。
+
+## 删除会话与 DB III 的一致性
+
+删除 Open WebUI 里的会话**不会**自动删除 DB III 中已挂载的五维锚点——DB III 是独立账本，锚点的价值也高于其出处会话。三处入口用来保持两边一致：
+
+1. **自动打标记**：`kos_chat_delete_sync.py` 订阅 `chat.deleted`。默认 Valve `on_chat_deleted = mark_dangling`，只把对应会话标记为「源会话已删除」，不删数据；改为 `purge` 则立即删除对应记录。
+2. **对话内对账**：`/attach gc` 列出所有待清理会话（含会话标题、锚点数、标记时间），确认后输入 `/attach gc confirm all` 或 `/attach gc confirm <session_uid> …` 才真正删除。该指令由 Filter 确定性处理，不经过 LLM。
+3. **控制台逐条删除**：<http://127.0.0.1:8787/map> → 映射工作台 → 已记录会话，每条右侧「删除」按钮；首次点击进入「确认删除」待命态并提示影响面，再次点击才执行。
+
+### `/attach gc` 为什么是「确定性回合」
+
+`/attach gc` 在 `inlet` 里执行，早于模型。实测（DeepSeek-V4.1-Flash + 真 Docker 版 OWUI 0.13.4）表明：**任何提示词都无法让模型承认一个它没有亲手执行的动作**——它会再读一次 `bridge_stats`，看到的是操作后的数字，于是宣布「计数没变，什么也没删」，与插件的可见输出直接冲突；即使把工具全部剥离，它仍以「我无法核实」为由拒认。
+
+因此这两条路径被拆成确定性链路：
+
+- `inlet` 剥掉本轮的 `tool_ids` / `tools` / `tool_servers`，模型没有可自证的入口；
+- 插件输出用 `message` 事件直接写进对话（前缀「Human KOS 插件输出（非模型生成）」）；
+- `outlet` 用插件自己的输出重建该回合的 `content` **与** `output`，模型的话术不再进入可见气泡（0.13.4 渲染的是结构化 `output`，只改 `content` 不够）。
+
+### 批量删除（`chat.deleted_all`）的边界
+
+`chat.deleted_all` 只带 `subject.id`（用户 id），**没有会话 id**，因此：
+
+- `on_chat_deleted_all = purge`：把该 Client 贡献的全部 DB III 会话当作孤儿，标记后删除（实测可用，含此前遗留的 dangling 记录）；
+- `on_chat_deleted_all = mark_dangling`（默认）：**什么都不做**——无法精确定位要标记哪几条，宁可不动账本；
+- Valve 是整体覆盖式写入：通过 `POST /api/v1/functions/id/<id>/valves/update` 只发一个键会清掉其余键，必须发送完整的 Valve 字典。
+
+> 事件是「删除后」通知且失败只写日志，因此 kos-engine 停机期间漏收的事件需要靠 `/attach gc` 或 `POST /v1/bridge/sessions/reconcile` 补齐。实测确认：停机期间删掉的会话不会自动变成 `dangling`；`reconcile` 用当前会话 id 做差集能修复，但 `/attach gc` 只列 `dangling`、**没有「扫描漏标」入口**，修复目前只能调 HTTP 接口。
