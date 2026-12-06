@@ -49,6 +49,8 @@ export interface ViewportResponse {
   zoom_tier: number;
   total_returned: number;
   truncated: boolean;
+  /** Nodes whose fan was collapsed because it exceeds the per-node edge budget. */
+  folded_hub_nodes?: number;
   nodes: ViewportNode[];
   edges: ViewportEdge[];
 }

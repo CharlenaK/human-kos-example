@@ -611,9 +611,10 @@ export class KnowledgeWorldMap {
       this.drawLabels();
       const extensionNodeCount = vp.nodes.filter((n) => (n.pack_id || "core") !== "core").length;
       const extTag = extensionNodeCount > 0 ? ` · 含扩展包 ${extensionNodeCount}` : "";
+      const anchorTag = vp.folded_hub_nodes ? ` · 折叠枢纽 ${vp.folded_hub_nodes}` : "";
       const capTag = vp.truncated ? "（已按视口截断）" : "";
       this.onStatusUpdate(
-        `LoD T${vp.zoom_tier} · ${vp.total_returned} 节点 · ${vp.edges.length} 边${extTag} ${capTag}`.trim(),
+        `LoD T${vp.zoom_tier} · ${vp.total_returned} 节点 · ${vp.edges.length} 边${extTag}${anchorTag} ${capTag}`.trim(),
       );
     } catch (err) {
       if (seq === this.loadSeq) {
