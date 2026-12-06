@@ -6,6 +6,7 @@ import {
   type MapPartition,
   type TraversalSubgraph,
   type ViewportNode,
+  type ViewportResponse,
   kosApi,
 } from "./api";
 
@@ -162,6 +163,8 @@ export class KnowledgeWorldMap {
   private suppressCameraRefresh = false;
   private loadSeq = 0;
   private lastViewportKey = "";
+  /** Last payload applied to the graph, so an overlay can be undone without a refetch. */
+  private lastViewport: ViewportResponse | null = null;
   /** Sorted ids of the extension packs the engine currently has mounted. */
   private mountedPackSignature = "";
   private initialized = false;
@@ -396,13 +399,35 @@ export class KnowledgeWorldMap {
     }, 270);
   }
 
+  /**
+   * Show one traversal and replace any previous one.
+   *
+   * Expanding a second node must not stack on the first: the overlay is rebuilt on top of
+   * the base viewport, so the previous run's highlight, nodes and edges are gone.
+   */
   overlayTraversal(sub: TraversalSubgraph): void {
     this.activeTraversal = sub;
     this.highlightedNodes.clear();
     this.highlightedEdges.clear();
-    this.applyTraversalOverlay(sub);
-    this.sigma.refresh();
-    this.drawLabels();
+    this.rerenderGraph();
+  }
+
+  /** Undo the traversal overlay; the base viewport is untouched. Returns false if idle. */
+  clearTraversal(): boolean {
+    if (!this.activeTraversal) return false;
+    this.activeTraversal = null;
+    this.highlightedNodes.clear();
+    this.highlightedEdges.clear();
+    // Keep the inspected node marked as selected once the overlay is gone.
+    if (this.pinnedFocusNode) {
+      this.highlightedNodes.add(this.pinnedFocusNode.node_id);
+    }
+    this.rerenderGraph();
+    return true;
+  }
+
+  hasTraversal(): boolean {
+    return this.activeTraversal !== null;
   }
 
   private ensurePinnedNodeInGraph(node: PinnedNode): void {
@@ -557,69 +582,92 @@ export class KnowledgeWorldMap {
 
       this.sigma.setCustomBBox({ x: [...WORLD_BBOX.x], y: [...WORLD_BBOX.y] });
 
-      const spreadCoords = spreadCoincidentCoords(vp.nodes);
+      this.lastViewport = vp;
+      this.renderGraph(vp);
 
-      this.graph.clear();
-      for (const n of vp.nodes) {
-        // Node ids are the graph key: a payload that repeats an id (a pack re-shipping a
-        // core bridge node) must never abort the whole render and blank the map.
-        if (this.graph.hasNode(n.node_id)) continue;
-        const fullLabel = n.canonical_label_zh || n.canonical_label_en || n.node_id;
-        const shortLabel = truncateMapLabel(fullLabel);
-        const [dx, dy] = spreadCoords.get(n.node_id) || [n.map_x, n.map_y];
-        this.graph.addNode(n.node_id, {
-          x: dx,
-          y: dy,
-          rawX: n.map_x,
-          rawY: n.map_y,
-          size: this.nodeSize(n),
-          label: shortLabel,
-          fullLabel,
-          color: this.highlightedNodes.has(n.node_id) ? this.palette.bridgeEdge : this.palette.facet[n.facet_type],
-          facetType: n.facet_type,
-          minZoomTier: n.min_zoom_tier,
-          infoContent: n.info_content,
-          zIndex: this.highlightedNodes.has(n.node_id) ? 2 : 1,
-        });
-      }
-
-      for (const e of vp.edges) {
-        if (
-          e.source_id !== e.target_id &&
-          this.graph.hasNode(e.source_id) &&
-          this.graph.hasNode(e.target_id) &&
-          !this.graph.hasEdge(e.source_id, e.target_id)
-        ) {
-          this.graph.addEdge(e.source_id, e.target_id, {
-            color: e.polarity < 0 ? this.palette.errorFg : this.palette.edgeMuted,
-            size: 0.7,
-            polarity: e.polarity,
-            zIndex: 0,
-          });
-        }
-      }
-
-      if (this.pinnedFocusNode) {
-        this.ensurePinnedNodeInGraph(this.pinnedFocusNode);
-      }
-      if (this.activeTraversal) {
-        this.applyTraversalOverlay(this.activeTraversal);
-      }
-
-      this.sigma.refresh();
-      this.drawVoronoi();
-      this.drawLabels();
       const extensionNodeCount = vp.nodes.filter((n) => (n.pack_id || "core") !== "core").length;
       const extTag = extensionNodeCount > 0 ? ` · 含扩展包 ${extensionNodeCount}` : "";
+      const anchorTag = vp.folded_hub_nodes ? ` · 折叠枢纽 ${vp.folded_hub_nodes}` : "";
       const capTag = vp.truncated ? "（已按视口截断）" : "";
       this.onStatusUpdate(
-        `LoD T${vp.zoom_tier} · ${vp.total_returned} 节点 · ${vp.edges.length} 边${extTag} ${capTag}`.trim(),
+        `LoD T${vp.zoom_tier} · ${vp.total_returned} 节点 · ${vp.edges.length} 边${extTag}${anchorTag} ${capTag}`.trim(),
       );
     } catch (err) {
       if (seq === this.loadSeq) {
         this.onStatusUpdate(`视口拉取失败: ${String(err)}`);
       }
     }
+  }
+
+  /**
+   * Rebuild the whole graph from one viewport payload (plus the current overlay).
+   *
+   * Every overlay change goes through a full rebuild rather than patching attributes:
+   * the payload is the single source of truth, so a traversal can be replaced or undone
+   * without leaving the previous run's nodes, edges and colours behind.
+   */
+  private renderGraph(vp: ViewportResponse): void {
+    const spreadCoords = spreadCoincidentCoords(vp.nodes);
+
+    this.graph.clear();
+    for (const n of vp.nodes) {
+      // Node ids are the graph key: a payload that repeats an id (a pack re-shipping a
+      // core bridge node) must never abort the whole render and blank the map.
+      if (this.graph.hasNode(n.node_id)) continue;
+      const fullLabel = n.canonical_label_zh || n.canonical_label_en || n.node_id;
+      const shortLabel = truncateMapLabel(fullLabel);
+      const [dx, dy] = spreadCoords.get(n.node_id) || [n.map_x, n.map_y];
+      this.graph.addNode(n.node_id, {
+        x: dx,
+        y: dy,
+        rawX: n.map_x,
+        rawY: n.map_y,
+        size: this.nodeSize(n),
+        label: shortLabel,
+        fullLabel,
+        color: this.highlightedNodes.has(n.node_id) ? this.palette.bridgeEdge : this.palette.facet[n.facet_type],
+        facetType: n.facet_type,
+        minZoomTier: n.min_zoom_tier,
+        infoContent: n.info_content,
+        zIndex: this.highlightedNodes.has(n.node_id) ? 2 : 1,
+      });
+    }
+
+    for (const e of vp.edges) {
+      if (
+        e.source_id !== e.target_id &&
+        this.graph.hasNode(e.source_id) &&
+        this.graph.hasNode(e.target_id) &&
+        !this.graph.hasEdge(e.source_id, e.target_id)
+      ) {
+        this.graph.addEdge(e.source_id, e.target_id, {
+          color: e.polarity < 0 ? this.palette.errorFg : this.palette.edgeMuted,
+          size: 0.7,
+          polarity: e.polarity,
+          zIndex: 0,
+        });
+      }
+    }
+
+    if (this.pinnedFocusNode) {
+      this.ensurePinnedNodeInGraph(this.pinnedFocusNode);
+    }
+    if (this.activeTraversal) {
+      this.applyTraversalOverlay(this.activeTraversal);
+    }
+
+    this.sigma.refresh();
+    this.drawVoronoi();
+    this.drawLabels();
+  }
+
+  private rerenderGraph(): void {
+    if (this.lastViewport) {
+      this.renderGraph(this.lastViewport);
+      return;
+    }
+    this.sigma.refresh();
+    this.drawLabels();
   }
 
   private drawVoronoi(): void {

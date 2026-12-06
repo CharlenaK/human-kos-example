@@ -253,6 +253,11 @@ class ViewportResponse(BaseModel):
     zoom_tier: int
     total_returned: int
     truncated: bool
+    # Nodes whose incident edges were left out of `edges` because they draw more than
+    # `MAX_NODE_EDGES` neighbours in this viewport (see `spatial._fold_hub_edges`). The
+    # node stays as a point; only the fan collapses. Reported so the UI can explain why
+    # the edge count is lower than the node count suggests.
+    folded_hub_nodes: int = 0
     nodes: List[ViewportNode] = Field(default_factory=list)
     edges: List[ViewportEdge] = Field(default_factory=list)
 

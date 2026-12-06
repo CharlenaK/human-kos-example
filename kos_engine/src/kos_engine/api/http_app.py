@@ -18,6 +18,7 @@ from kos_engine.bridge.importers.open_webui import import_open_webui_export
 from kos_engine.bridge.models import AttachConfirmRequest
 from kos_engine.bridge.serendipity import compute_topic_collections, generate_serendipity_briefing
 from kos_engine.core.models import ALL_FACETS, FacetType, RetrievalMode
+from kos_engine.core.pack_labels import pack_display_names
 from kos_engine.core.workspace import KosWorkspace
 
 
@@ -165,10 +166,13 @@ def create_app(
     @app.get("/v1/meta")
     def get_meta() -> Dict[str, Any]:
         meta = workspace.get_meta()
+        available = workspace.list_available_extensions()
         return {
             "meta": meta.model_dump(),
-            "available_extensions": workspace.list_available_extensions(),
+            "available_extensions": available,
             "attached_extensions": {k: v.model_dump() for k, v in workspace.get_attached_packs().items()},
+            # Pack ids are storage keys; every reader-facing surface renders these instead.
+            "extension_labels": pack_display_names([*available, *workspace.get_attached_packs()]),
         }
 
     @app.post("/v1/extensions/attach")

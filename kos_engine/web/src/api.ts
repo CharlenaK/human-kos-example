@@ -49,6 +49,8 @@ export interface ViewportResponse {
   zoom_tier: number;
   total_returned: number;
   truncated: boolean;
+  /** Nodes whose fan was collapsed because it exceeds the per-node edge budget. */
+  folded_hub_nodes?: number;
   nodes: ViewportNode[];
   edges: ViewportEdge[];
 }
@@ -172,6 +174,8 @@ export const kosApi = {
       };
       available_extensions: string[];
       attached_extensions?: Record<string, { share_alike: boolean; local_only: boolean }>;
+      /** pack_id -> 【中文全称（英文缩写）】; pack ids are storage keys, not reader-facing names. */
+      extension_labels?: Record<string, string>;
     }>("/v1/meta"),
 
   attachExtension: (pack_id: string) =>
