@@ -276,6 +276,19 @@ class KosWorkspace:
                         else 0
                     )
 
+                tier_counts: Dict[int, int] = {}
+                if pack_kind == "standard":
+                    # One aggregate over a single scan: `GROUP BY` on an attached
+                    # read-only database makes SQLite build an ephemeral index and fails
+                    # with SQLITE_CANTOPEN under `query_only`, so avoid it here.
+                    row = self._con.execute(
+                        "SELECT "
+                        "SUM(min_zoom_tier = 0), SUM(min_zoom_tier = 1), "
+                        "SUM(min_zoom_tier = 2), SUM(min_zoom_tier = 3) "
+                        f"FROM {alias}.kos_nodes"
+                    ).fetchone()
+                    tier_counts = {tier: int(row[tier] or 0) for tier in range(4)}
+
                 info = AttachedPackInfo(
                     pack_id=pack_id,
                     db_alias=alias,
@@ -289,6 +302,7 @@ class KosWorkspace:
                     dist_tiers=tiers,
                     share_alike=share_alike,
                     local_only=local_only,
+                    tier_counts=tier_counts,
                 )
                 self._attached[pack_id] = info
                 return info

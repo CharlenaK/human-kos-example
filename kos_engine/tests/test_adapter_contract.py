@@ -326,3 +326,109 @@ def test_spatial_viewport_and_voronoi_partitions(workspace: KosWorkspace) -> Non
     for p in parts[:5]:
         assert p.geometry.get("type") in ("Polygon", "MultiPolygon")
         assert len(p.geometry.get("coordinates", [])) > 0
+
+
+def test_viewport_and_partitions_include_mounted_extension_packs(workspace: KosWorkspace) -> None:
+    """FEAT-16: viewport + Voronoi layers union the core pack with mounted standard packs.
+
+    Mounting an extension pack must add its 2D points, its intra-pack edges and its
+    partition outlines to the shared UMAP space; detaching must remove them again.
+    `pack_id` on every node/partition is the provenance handle callers rely on.
+    """
+    for pack_id in list(workspace.active_packages):
+        if pack_id != "core":
+            workspace.detach_extension(pack_id)
+
+    core_vp = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=1, limit=2500)
+    assert core_vp.total_returned > 0
+    assert {n.pack_id for n in core_vp.nodes} == {"core"}
+    assert {p.pack_id for p in workspace.get_map_partitions()} == {"core"}
+
+    workspace.attach_extension("unesco")
+    try:
+        merged = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=1, limit=2500)
+        assert {n.pack_id for n in merged.nodes} == {"core", "unesco"}
+        assert merged.total_returned > core_vp.total_returned
+        assert all(n.node_id.startswith("unesco:") for n in merged.nodes if n.pack_id == "unesco")
+
+        bbox = (6500.0, 5600.0, 7000.0, 6000.0)
+        inside = workspace.query_viewport(bbox, zoom_tier=3, limit=2500)
+        assert inside.total_returned > 0
+        assert all(bbox[0] <= n.map_x <= bbox[2] and bbox[1] <= n.map_y <= bbox[3] for n in inside.nodes)
+        assert any(n.pack_id == "unesco" for n in inside.nodes)
+
+        merged_parts = workspace.get_map_partitions()
+        assert {p.pack_id for p in merged_parts} == {"core", "unesco"}
+        for part in merged_parts:
+            if part.pack_id == "unesco":
+                assert part.partition_id.startswith("unesco")
+                assert part.geometry.get("type") in ("Polygon", "MultiPolygon")
+    finally:
+        workspace.detach_extension("unesco")
+
+    restored = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=1, limit=2500)
+    assert {n.pack_id for n in restored.nodes} == {"core"}
+    assert {p.pack_id for p in workspace.get_map_partitions()} == {"core"}
+
+
+def test_viewport_dedupes_node_ids_shared_with_core(workspace: KosWorkspace) -> None:
+    """BUG-05: a pack may re-ship core bridge nodes; the merged viewport must not repeat ids.
+
+    Node ids are the client graph key, so one duplicated id aborts `Graph.addNode` and the
+    whole viewport render is dropped. `compendium` shares 22 `comp:*` anchors with core.
+    """
+    ext_dir = workspace.ext_dir
+    if ext_dir is None or not (Path(ext_dir) / "compendium.sqlite").is_file():
+        pytest.skip("compendium extension pack not available")
+
+    row = workspace._con.execute(
+        "SELECT map_x, map_y FROM kos_nodes WHERE node_id = 'comp:H_14'"
+    ).fetchone()
+    assert row is not None
+    mx, my = float(row[0]), float(row[1])
+
+    workspace.attach_extension("compendium")
+    try:
+        vp = workspace.query_viewport((mx - 200, my - 200, mx + 200, my + 200), zoom_tier=3, limit=5000)
+        ids = [n.node_id for n in vp.nodes]
+        assert ids, "the overlap anchor must be visible in its own bbox"
+        assert len(ids) == len(set(ids)), "merged viewport must not repeat node ids"
+        assert ids.count("comp:H_14") == 1
+        # Core owns the shared id, so the overlap resolves to the core provenance layer.
+        anchor = next(n for n in vp.nodes if n.node_id == "comp:H_14")
+        assert anchor.pack_id == "core"
+        assert any(n.pack_id == "compendium" for n in vp.nodes)
+    finally:
+        workspace.detach_extension("compendium")
+
+
+def test_lod_tier_budget_keeps_deep_tiers_and_packs_visible(workspace: KosWorkspace) -> None:
+    """Deep LoD tiers keep a share of the viewport budget (T3 must actually show tier-3 nodes).
+
+    Shallow-first ordering spent the whole budget on core T0-T2 (3,336 nodes), so the T3
+    control and every mounted pack whose nodes are tier 3 (lcsh, dila, periodo,
+    compendium) were invisible at the full-map zoom.
+    """
+    for pack_id in list(workspace.active_packages):
+        if pack_id != "core":
+            workspace.detach_extension(pack_id)
+
+    vp3 = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=3, limit=2500)
+    tiers = {n.min_zoom_tier for n in vp3.nodes}
+    assert tiers == {0, 1, 2, 3}, f"expected every LoD tier to be represented, got {tiers}"
+    deep = [n for n in vp3.nodes if n.min_zoom_tier == 3]
+    assert len(deep) > 100, "tier 3 must receive a real share of the budget"
+
+    vp1 = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=1, limit=2500)
+    assert {n.min_zoom_tier for n in vp1.nodes} <= {0, 1}
+
+    workspace.attach_extension("lcsh")
+    try:
+        merged = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=3, limit=2500)
+        lcsh_nodes = [n for n in merged.nodes if n.pack_id == "lcsh"]
+        assert len(lcsh_nodes) > 100, "a mounted tier-3 pack must be visible at T3"
+        assert all(n.node_id.startswith("lcsh:") for n in lcsh_nodes)
+        # The pack takes turns with core inside each tier, so it cannot be crowded out.
+        assert any(n.pack_id == "core" for n in merged.nodes)
+    finally:
+        workspace.detach_extension("lcsh")
