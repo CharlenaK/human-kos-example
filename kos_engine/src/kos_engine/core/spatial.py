@@ -46,7 +46,7 @@ _NODE_SQL = """
       AND s.max_y >= ? AND s.min_y <= ?
       AND n.min_zoom_tier = ?
       AND n.facet_type IN ({facet_ph})
-    ORDER BY n.info_content DESC
+    {order_by}
     LIMIT ?
 """
 
@@ -65,7 +65,7 @@ _NODE_SCAN_SQL = """
       AND n.map_y >= ? AND n.map_y <= ?
       AND n.min_zoom_tier = ?
       AND n.facet_type IN ({facet_ph})
-    ORDER BY n.info_content DESC
+    {order_by}
     LIMIT ?
 """
 
@@ -209,6 +209,10 @@ def query_viewport(
         used = 0
         tier_count = zoom_tier + 1
 
+        flat_tiers: Dict[str, Tuple[int, ...]] = {
+            pack_id: ws.flat_ic_tiers(pack_id) for pack_id, _ in schemas
+        }
+
         for tier_index, tier in enumerate(range(tier_count)):
             if used >= effective_limit:
                 break
@@ -224,8 +228,15 @@ def query_viewport(
             for pack_id, schema in schemas:
                 if not _tier_reachable(ws, pack_id, tier):
                     continue
+                # Skip the `ORDER BY` when the tier's `info_content` is constant: every
+                # row ties, so the ordering cannot change which rows the budget keeps,
+                # while SQLite still sorts the whole matched set. That sorter is what
+                # made a full-map T3 viewport cost ~590 ms of node queries; on the packs
+                # whose tier 3 has a single IC value (lcsh/dila/periodo/compendium/iscedf)
+                # it was 100% waste. Tiers with a real IC spread keep the ordering.
+                order_by = "" if tier in flat_tiers[pack_id] else "ORDER BY n.info_content DESC"
                 fetched = ws._con.execute(
-                    node_sql.format(schema=schema, facet_ph=facet_ph),
+                    node_sql.format(schema=schema, facet_ph=facet_ph, order_by=order_by),
                     (min_x, max_x, min_y, max_y, tier, *facet_list, quota),
                 ).fetchall()
                 if fetched:

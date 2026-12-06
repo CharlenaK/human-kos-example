@@ -51,6 +51,39 @@ def _to_readonly_sqlite_uri(path: Path) -> str:
     return f"file:{encoded}?mode=ro"
 
 
+# One scan over a pack's nodes yields both the per-tier node counts and the per-tier
+# `info_content` range. The range is what tells the viewport whether sorting a tier by
+# `info_content` can change anything: when min == max every row ties, and the sorter is
+# pure cost (lcsh tier 3 is 275,230 rows with a single value: ~170 ms of nothing).
+#
+# `GROUP BY` is unusable here -- on an attached read-only database SQLite builds an
+# ephemeral index and fails with SQLITE_CANTOPEN under `query_only` -- so all twelve
+# aggregates ride in one pass. Columns 0-3 are counts, then (min, max) per tier.
+_TIER_STATS_SQL = (
+    "SELECT "
+    "SUM(min_zoom_tier = 0), SUM(min_zoom_tier = 1), "
+    "SUM(min_zoom_tier = 2), SUM(min_zoom_tier = 3), "
+    "MIN(CASE WHEN min_zoom_tier = 0 THEN info_content END), "
+    "MAX(CASE WHEN min_zoom_tier = 0 THEN info_content END), "
+    "MIN(CASE WHEN min_zoom_tier = 1 THEN info_content END), "
+    "MAX(CASE WHEN min_zoom_tier = 1 THEN info_content END), "
+    "MIN(CASE WHEN min_zoom_tier = 2 THEN info_content END), "
+    "MAX(CASE WHEN min_zoom_tier = 2 THEN info_content END), "
+    "MIN(CASE WHEN min_zoom_tier = 3 THEN info_content END), "
+    "MAX(CASE WHEN min_zoom_tier = 3 THEN info_content END) "
+    "FROM {schema}.kos_nodes"
+)
+
+
+def _flat_ic_tiers(row: Sequence) -> List[int]:
+    """Tiers whose `info_content` has exactly one value, given a `_TIER_STATS_SQL` row."""
+    return [
+        tier
+        for tier in range(4)
+        if int(row[tier] or 0) > 0 and row[4 + 2 * tier] == row[5 + 2 * tier]
+    ]
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -100,6 +133,9 @@ class KosWorkspace:
         self._attached: Dict[str, AttachedPackInfo] = {}
         # Cache of (pack_id, facet_type) -> (node_ids, float32_matrix)
         self._vec_cache: Dict[Tuple[str, str], Tuple[List[str], np.ndarray]] = {}
+        # Core's flat-IC tiers, computed on first viewport query (84k rows, ~15 ms) so
+        # opening a workspace in a test does not pay for it up front.
+        self._core_flat_ic_tiers: Optional[Tuple[int, ...]] = None
 
         self._sha256_verified: Optional[bool] = None
         if verify_sha256:
@@ -129,6 +165,7 @@ class KosWorkspace:
         with self._lock:
             self._vec_cache.clear()
             self._attached.clear()
+            self._core_flat_ic_tiers = None
             self._con.close()
 
     def __enter__(self) -> "KosWorkspace":
@@ -277,17 +314,12 @@ class KosWorkspace:
                     )
 
                 tier_counts: Dict[int, int] = {}
+                tier_ic_flat: List[int] = []
                 if pack_kind == "standard":
-                    # One aggregate over a single scan: `GROUP BY` on an attached
-                    # read-only database makes SQLite build an ephemeral index and fails
-                    # with SQLITE_CANTOPEN under `query_only`, so avoid it here.
-                    row = self._con.execute(
-                        "SELECT "
-                        "SUM(min_zoom_tier = 0), SUM(min_zoom_tier = 1), "
-                        "SUM(min_zoom_tier = 2), SUM(min_zoom_tier = 3) "
-                        f"FROM {alias}.kos_nodes"
-                    ).fetchone()
+                    # One aggregate over a single scan: see `_TIER_STATS_SQL`.
+                    row = self._con.execute(_TIER_STATS_SQL.format(schema=alias)).fetchone()
                     tier_counts = {tier: int(row[tier] or 0) for tier in range(4)}
+                    tier_ic_flat = _flat_ic_tiers(row)
 
                 info = AttachedPackInfo(
                     pack_id=pack_id,
@@ -303,6 +335,7 @@ class KosWorkspace:
                     share_alike=share_alike,
                     local_only=local_only,
                     tier_counts=tier_counts,
+                    tier_ic_flat=tier_ic_flat,
                 )
                 self._attached[pack_id] = info
                 return info
@@ -320,6 +353,23 @@ class KosWorkspace:
             # Clear cached statements before DETACH so SQLite releases schema locks cleanly
             self._con.execute("PRAGMA shrink_memory;")
             self._con.execute(f"DETACH DATABASE {info.db_alias}")
+
+    def flat_ic_tiers(self, pack_id: str = "core") -> Tuple[int, ...]:
+        """LoD tiers whose `info_content` is constant, per pack (core included).
+
+        Used by the viewport to drop the `ORDER BY info_content DESC` on tiers where every
+        row ties: the ordering cannot change the selection, but the sorter still costs a
+        full pass (lcsh T3: 275,230 rows, one value, ~170 ms).
+        """
+        if pack_id != "core":
+            with self._lock:
+                info = self._attached.get(pack_id)
+            return tuple(info.tier_ic_flat) if info else ()
+        with self._lock:
+            if self._core_flat_ic_tiers is None:
+                row = self._con.execute(_TIER_STATS_SQL.format(schema="main")).fetchone()
+                self._core_flat_ic_tiers = tuple(_flat_ic_tiers(row))
+            return self._core_flat_ic_tiers
 
     def get_attached_packs(self) -> Dict[str, AttachedPackInfo]:
         with self._lock:

@@ -108,6 +108,11 @@ class AttachedPackInfo(BaseModel):
     # LoD tier -> node count, measured once at attach so the viewport can skip tiers a
     # pack does not populate (e.g. `lcsh` is 275k nodes but only tier 0 and 3).
     tier_counts: Dict[int, int] = Field(default_factory=dict)
+    # LoD tiers whose `info_content` has a single value across every node of the pack.
+    # Sorting such a tier by `info_content` cannot change the result, and the sort is the
+    # only expensive part of a whole-map viewport (lcsh T3: 275k rows, one IC value,
+    # +170 ms of sorter for nothing).
+    tier_ic_flat: List[int] = Field(default_factory=list)
 
 
 class FacetCandidate(BaseModel):
