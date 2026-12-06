@@ -105,6 +105,9 @@ class AttachedPackInfo(BaseModel):
     dist_tiers: List[str] = Field(default_factory=list)
     share_alike: bool = False
     local_only: bool = False
+    # LoD tier -> node count, measured once at attach so the viewport can skip tiers a
+    # pack does not populate (e.g. `lcsh` is 275k nodes but only tier 0 and 3).
+    tier_counts: Dict[int, int] = Field(default_factory=dict)
 
 
 class FacetCandidate(BaseModel):
@@ -234,6 +237,7 @@ class ViewportNode(BaseModel):
     source_id: str
     license_spdx: str
     dist_tier: str
+    pack_id: str = "core"
 
 
 class ViewportEdge(BaseModel):
@@ -255,6 +259,7 @@ class ViewportResponse(BaseModel):
 
 class MapPartitionGeoJSON(BaseModel):
     partition_id: str
+    pack_id: str = "core"
     facet_type: FacetType
     label_en: str
     label_zh: Optional[str] = None

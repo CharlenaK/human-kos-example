@@ -171,11 +171,48 @@ async function bootstrap(): Promise<void> {
   // `human_kos_ext/` is reachable here, not just a hand-picked few.
   const extBar = document.getElementById("ext-pack-bar");
   const extAnchor = document.getElementById("btn-reset-camera");
+  type MetaPayload = Awaited<ReturnType<typeof kosApi.getMeta>>;
 
-  function renderExtensionBar(meta: {
-    available_extensions: string[];
-    attached_extensions?: Record<string, { share_alike: boolean; local_only: boolean }>;
-  }): void {
+  // The ShareAlike attribution notice is a STANDING row, never an append-only
+  // toast: it is always present in the DOM and its text is re-derived from
+  // `/v1/meta` on every render. Mounting or unmounting therefore only changes
+  // the listed packs — the row cannot go stale after an unmount, and mounting a
+  // second CC BY-SA pack cannot hide the first one.
+  function renderShareAlikeMountNotice(meta: MetaPayload): void {
+    const row = document.getElementById("ext-mount-notice");
+    const listEl = document.getElementById("ext-mount-list");
+    const packsEl = document.getElementById("ext-mount-packs");
+    const hintEl = document.getElementById("ext-mount-hint");
+    if (!row || !listEl || !packsEl || !hintEl) return;
+
+    const attached = meta.attached_extensions || {};
+    const saPacks = Object.keys(attached)
+      .filter((packId) => attached[packId]?.share_alike)
+      .sort();
+
+    row.classList.toggle("is-active", saPacks.length > 0);
+    listEl.textContent =
+      saPacks.length > 0 ? "已挂载如下 CC BY-SA 扩展包：" : "已挂载如下 CC BY-SA 扩展包：无";
+
+    // One mounted pack per list item — never a punctuation-joined sentence.
+    packsEl.textContent = "";
+    for (const packId of saPacks) {
+      const item = document.createElement("li");
+      item.textContent = packId;
+      packsEl.appendChild(item);
+    }
+    packsEl.classList.toggle("is-hidden", saPacks.length === 0);
+
+    hintEl.textContent =
+      saPacks.length > 0
+        ? "对外导出衍生结果时，应保留这些扩展包的 ShareAlike 署名声明。"
+        : "对外导出衍生结果时，无需额外的 ShareAlike 署名声明。";
+  }
+
+  function renderExtensionBar(meta: MetaPayload): void {
+    renderShareAlikeMountNotice(meta);
+    // FEAT-16: the viewport and partition layers follow the mounted pack set.
+    map.setMountedPacks(Object.keys(meta.attached_extensions || {}));
     if (!extBar) return;
     for (const stale of Array.from(extBar.querySelectorAll<HTMLButtonElement>("[data-ext]"))) {
       stale.remove();
@@ -202,27 +239,19 @@ async function bootstrap(): Promise<void> {
         try {
           if (mounted) {
             await kosApi.detachExtension(packId);
-            btn.classList.remove("is-active");
-            btn.textContent = packId;
             showToast(`已卸载扩展包 ${packId}`);
           } else {
-            const info = await kosApi.attachExtension(packId);
-            btn.classList.add("is-active");
-            btn.textContent = info.share_alike ? `${packId} (SA)` : packId;
-            if (info.share_alike) {
-              updateComplianceBanner({
-                share_alike_triggered: true,
-                local_only_triggered: false,
-                required_notices: [],
-                summary: `已挂载 CC BY-SA 扩展包（${packId}），对外导出衍生结果时应保留 ShareAlike 署名声明。`,
-              });
-            }
+            await kosApi.attachExtension(packId);
             showToast(`已按需挂载只读扩展包 ${packId}`);
           }
+          // Re-render the whole bar (and the standing ShareAlike notice) from
+          // `/v1/meta` so chip state and the licence notice share one source of
+          // truth and can never drift apart.
+          renderExtensionBar(await kosApi.getMeta());
         } catch (err) {
           showToast(`扩展包操作失败：${String(err)}`);
         } finally {
-          btn.disabled = false;
+          if (btn.isConnected) btn.disabled = false;
         }
       });
       extBar.insertBefore(btn, extAnchor);

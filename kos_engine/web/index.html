@@ -102,6 +102,18 @@
               <span class="kos-label-micro">按需挂载</span>
               <button type="button" class="kos-chip-sm" id="btn-reset-camera">重置视口</button>
             </div>
+            <!-- Standing ShareAlike mount notice: always rendered, content always
+                 re-derived from /v1/meta, so it can never go stale or disappear. -->
+            <div class="kos-hud-row kos-ext-notice" id="ext-mount-notice" role="status" aria-live="polite">
+              <span class="kos-ext-notice-badge">CC BY-SA</span>
+              <div class="kos-ext-notice-body">
+                <div class="kos-ext-notice-line" id="ext-mount-list">已挂载如下 CC BY-SA 扩展包：无</div>
+                <ul class="kos-ext-notice-packs is-hidden" id="ext-mount-packs"></ul>
+                <div class="kos-ext-notice-line kos-ext-notice-hint" id="ext-mount-hint">
+                  对外导出衍生结果时，无需额外的 ShareAlike 署名声明。
+                </div>
+              </div>
+            </div>
           </section>
 
           <!-- Search Results Popover -->

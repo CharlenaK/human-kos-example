@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from kos_engine.core.models import (
     ALL_FACETS,
@@ -18,6 +18,117 @@ if TYPE_CHECKING:
     from kos_engine.core.workspace import KosWorkspace
 
 MAX_VIEWPORT_LIMIT = 5000
+MAX_VIEWPORT_EDGES = 3000
+
+# Frozen layout domain (see `layout_version`), used to pick a scan strategy.
+_WORLD_SPAN = 10000.0
+# Above this bbox-to-world area ratio the R*Tree join stops being selective and its
+# per-row node lookups dominate, so a straight table scan is much cheaper.
+_SCAN_AREA_FRACTION = 0.10
+
+# The frozen UMAP layout is shared by the core pack and every standard extension pack
+# (`layout_version = umap-n15-d01-cos-s42-v1`, same 0–10000 coordinate domain), so one
+# bbox query stays meaningful across schemas.
+_NODE_SQL = """
+    SELECT n.node_id, n.spatial_id, n.facet_type,
+           n.canonical_label_en, n.canonical_label_zh,
+           n.breadcrumb_path, n.info_content,
+           n.map_x, n.map_y, n.domain_partition_id, n.min_zoom_tier,
+           n.source_id, pr.license_spdx, pr.dist_tier
+    FROM {schema}.kos_spatial s
+    JOIN {schema}.kos_nodes n ON n.spatial_id = s.id
+    JOIN {schema}.kos_provenance pr ON pr.source_id = n.source_id
+    WHERE s.max_x >= ? AND s.min_x <= ?
+      AND s.max_y >= ? AND s.min_y <= ?
+      AND n.min_zoom_tier = ?
+      AND n.facet_type IN ({facet_ph})
+    ORDER BY n.info_content DESC
+    LIMIT ?
+"""
+
+# Same result shape as `_NODE_SQL`, but driven by the plain node coordinates. Large
+# packs (lcsh: 275k nodes) otherwise pay hundreds of thousands of R*Tree row lookups for
+# a whole-map viewport: 4.3 s via the R*Tree vs <150 ms here.
+_NODE_SCAN_SQL = """
+    SELECT n.node_id, n.spatial_id, n.facet_type,
+           n.canonical_label_en, n.canonical_label_zh,
+           n.breadcrumb_path, n.info_content,
+           n.map_x, n.map_y, n.domain_partition_id, n.min_zoom_tier,
+           n.source_id, pr.license_spdx, pr.dist_tier
+    FROM {schema}.kos_nodes n
+    JOIN {schema}.kos_provenance pr ON pr.source_id = n.source_id
+    WHERE n.map_x >= ? AND n.map_x <= ?
+      AND n.map_y >= ? AND n.map_y <= ?
+      AND n.min_zoom_tier = ?
+      AND n.facet_type IN ({facet_ph})
+    ORDER BY n.info_content DESC
+    LIMIT ?
+"""
+
+_EDGE_SQL = """
+    SELECT source_id, target_id, relation_type, weight, polarity
+    FROM {schema}.kos_edges
+    WHERE polarity = 1
+      AND source_id IN ({ph})
+      AND target_id IN ({ph})
+    ORDER BY CASE relation_type
+        WHEN 'oa:cooccur' THEN 0
+        WHEN 'skos:closeMatch' THEN 1
+        WHEN 'skos:related' THEN 2
+        ELSE 3
+    END, weight DESC
+    LIMIT ?
+"""
+
+_PARTITION_SQL = """
+    SELECT partition_id, facet_type, label_en, label_zh, layout_version,
+           centroid_x, centroid_y, min_x, max_x, min_y, max_y,
+           polygon_geojson, node_count
+    FROM {schema}.kos_map_partitions
+    {where}
+    ORDER BY facet_type, node_count DESC
+"""
+
+
+def _map_schemas(ws: "KosWorkspace") -> List[Tuple[str, str]]:
+    """Return `[(pack_id, sql_schema)]` for the core pack plus every attached standard pack.
+
+    `cn_rel` is the alias-bridge pack: it ships `cn_relations` / `cn_alias` and no
+    `kos_nodes`, so it contributes relations but no 2D points and is skipped here.
+    """
+    with ws._lock:
+        schemas: List[Tuple[str, str]] = [("core", "main")]
+        for pack_id, info in ws._attached.items():
+            if info.pack_kind == "standard" and info.node_count > 0:
+                schemas.append((pack_id, info.db_alias))
+    return sorted(schemas, key=lambda item: (item[0] != "core", item[0]))
+
+
+def _prefer_full_scan(min_x: float, max_x: float, min_y: float, max_y: float) -> bool:
+    """True when a plain `kos_nodes` scan beats the R*Tree index for this bbox.
+
+    Small viewports are highly selective in the R*Tree (a zoomed box returns in ~1 ms),
+    while a whole-map viewport matches nearly every row and then pays one `kos_nodes`
+    index lookup per match — the dominant cost for the 275k-node packs.
+    """
+    width = min(max(max_x - min_x, 0.0), _WORLD_SPAN)
+    height = min(max(max_y - min_y, 0.0), _WORLD_SPAN)
+    return (width * height) / (_WORLD_SPAN * _WORLD_SPAN) >= _SCAN_AREA_FRACTION
+
+
+def _tier_reachable(ws: "KosWorkspace", pack_id: str, tier: int) -> bool:
+    """False when a pack is known to have no nodes in this LoD tier.
+
+    Skipping is worth it for the big packs: `lcsh` populates only tiers 0 and 3, so half
+    the per-tier queries would scan 275k rows to return nothing.
+    """
+    if pack_id == "core":
+        return True
+    with ws._lock:
+        info = ws._attached.get(pack_id)
+    if info is None or not info.tier_counts:
+        return True
+    return info.tier_counts.get(tier, 0) > 0
 
 
 def query_viewport(
@@ -29,7 +140,13 @@ def query_viewport(
     limit: int = 2000,
     include_edges: bool = True,
 ) -> ViewportResponse:
-    """Query frozen UMAP 2D coordinates via SQLite R*Tree (`kos_spatial`) + 4-level LoD."""
+    """Query frozen UMAP 2D coordinates via SQLite R*Tree (`kos_spatial`) + 4-level LoD.
+
+    The viewport is the union of the core pack and every attached standard extension
+    pack: mounting adds that pack's points and intra-pack edges to the same UMAP space,
+    detaching removes them again. Every node carries `pack_id` so callers can tell the
+    provenance layer apart.
+    """
     min_x, min_y, max_x, max_y = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
     if min_x > max_x:
         min_x, max_x = max_x, min_x
@@ -44,56 +161,94 @@ def query_viewport(
     facet_ph = ",".join("?" for _ in facet_list)
 
     with ws._lock:
-        rows = ws._con.execute(
-            f"""
-            SELECT n.node_id, n.spatial_id, n.facet_type,
-                   n.canonical_label_en, n.canonical_label_zh,
-                   n.breadcrumb_path, n.info_content,
-                   n.map_x, n.map_y, n.domain_partition_id, n.min_zoom_tier,
-                   n.source_id, pr.license_spdx, pr.dist_tier
-            FROM kos_spatial s
-            JOIN kos_nodes n ON n.spatial_id = s.id
-            JOIN kos_provenance pr ON pr.source_id = n.source_id
-            WHERE s.max_x >= ? AND s.min_x <= ?
-              AND s.max_y >= ? AND s.min_y <= ?
-              AND n.min_zoom_tier <= ?
-              AND n.facet_type IN ({facet_ph})
-            ORDER BY n.min_zoom_tier ASC, n.info_content DESC
-            LIMIT ?
-            """,
-            (min_x, max_x, min_y, max_y, zoom_tier, *facet_list, effective_limit + 1),
-        ).fetchall()
+        schemas = _map_schemas(ws)
+        node_sql = _NODE_SCAN_SQL if _prefer_full_scan(min_x, max_x, min_y, max_y) else _NODE_SQL
 
-        truncated = len(rows) > effective_limit
-        rows = rows[:effective_limit]
-        nodes = [ViewportNode(**dict(r)) for r in rows]
+        # Per-tier budget allocation. A plain `ORDER BY min_zoom_tier, info_content`
+        # spends the whole budget on the shallow tiers before any deep node is reached
+        # (core's T0-T2 alone are 3,336 nodes), so the T3 view and every mounted pack
+        # whose nodes live in tier 3 would never be drawn. Each tier therefore gets a
+        # share of the remaining budget, and within a tier the mounted packs take turns
+        # so no single pack can crowd the others out.
+        selected: List[Tuple[str, Any]] = []
+        seen_node_ids: set = set()
+        used = 0
+        tier_count = zoom_tier + 1
+
+        for tier_index, tier in enumerate(range(tier_count)):
+            if used >= effective_limit:
+                break
+            quota = max(1, (effective_limit - used) // (tier_count - tier_index))
+
+            per_pack: List[List[Tuple[str, Any]]] = []
+            for pack_id, schema in schemas:
+                if not _tier_reachable(ws, pack_id, tier):
+                    continue
+                fetched = ws._con.execute(
+                    node_sql.format(schema=schema, facet_ph=facet_ph),
+                    (min_x, max_x, min_y, max_y, tier, *facet_list, quota),
+                ).fetchall()
+                if fetched:
+                    per_pack.append([(pack_id, row) for row in fetched])
+
+            # Round-robin by per-pack rank inside this tier, deduplicating node ids: a
+            # pack may re-ship nodes the core pack already embeds as bridge seeds (e.g.
+            # `compendium` vs core's `comp:*` anchors) and node ids are the client graph key.
+            rank = 0
+            while used < effective_limit:
+                progressed = False
+                for candidates in per_pack:
+                    if rank >= len(candidates):
+                        continue
+                    pack_id, row = candidates[rank]
+                    progressed = True
+                    node_id = str(row["node_id"])
+                    if node_id in seen_node_ids:
+                        continue
+                    seen_node_ids.add(node_id)
+                    selected.append((pack_id, row))
+                    used += 1
+                    if used >= effective_limit:
+                        break
+                if not progressed:
+                    break
+                rank += 1
+
+        truncated = used >= effective_limit
+        nodes = [ViewportNode(**{**dict(r), "pack_id": pack_id}) for pack_id, r in selected]
 
         edges: List[ViewportEdge] = []
         if include_edges and len(nodes) >= 2:
-            # Fetch a bounded set of intra-viewport edges (prioritize bridge & parent edges)
-            node_ids = [n.node_id for n in nodes[:1500]]
-            ph = ",".join("?" for _ in node_ids)
-            edge_rows = ws._con.execute(
-                f"""
-                SELECT source_id, target_id, relation_type, weight, polarity
-                FROM kos_edges
-                WHERE polarity = 1
-                  AND source_id IN ({ph})
-                  AND target_id IN ({ph})
-                ORDER BY CASE relation_type
-                    WHEN 'oa:cooccur' THEN 0
-                    WHEN 'skos:closeMatch' THEN 1
-                    WHEN 'skos:related' THEN 2
-                    ELSE 3
-                END, weight DESC
-                LIMIT 3000
-                """,
-                (*node_ids, *node_ids),
-            ).fetchall()
-            edges = [ViewportEdge(**dict(er)) for er in edge_rows]
+            # Fetch a bounded set of intra-viewport edges (prioritize bridge & parent
+            # edges). Edges are queried per schema so an extension pack never scans the
+            # core edge table and vice versa.
+            node_ids_by_pack: Dict[str, List[str]] = {}
+            for node in nodes[:1500]:
+                node_ids_by_pack.setdefault(node.pack_id, []).append(node.node_id)
+
+            seen_pairs: set = set()
+            for pack_id, schema in schemas:
+                node_ids = node_ids_by_pack.get(pack_id) or []
+                if len(node_ids) < 2:
+                    continue
+                ph = ",".join("?" for _ in node_ids)
+                edge_rows = ws._con.execute(
+                    _EDGE_SQL.format(schema=schema, ph=ph),
+                    (*node_ids, *node_ids, MAX_VIEWPORT_EDGES),
+                ).fetchall()
+                for er in edge_rows:
+                    key = (er["source_id"], er["target_id"])
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
+                    edges.append(ViewportEdge(**dict(er)))
+                    if len(edges) >= MAX_VIEWPORT_EDGES:
+                        break
+                if len(edges) >= MAX_VIEWPORT_EDGES:
+                    break
 
         return ViewportResponse(
-            bbox=(min_x, min_y, max_x, max_y),
+            bbox=(min_x, max_x, min_y, max_y),
             zoom_tier=zoom_tier,
             total_returned=len(nodes),
             truncated=truncated,
@@ -103,62 +258,61 @@ def query_viewport(
 
 
 def get_map_partitions(ws: "KosWorkspace", facet: Optional[FacetType] = None) -> List[MapPartitionGeoJSON]:
-    """Return frozen Voronoi partition GeoJSON polygons from `kos_map_partitions`."""
+    """Return frozen Voronoi partition GeoJSON polygons from `kos_map_partitions`.
+
+    Partitions are unioned over the core pack and every attached standard extension
+    pack. Extension `partition_id` values are namespaced (`<pack_id>:<id>`) so a pack
+    cannot shadow a core partition that happens to reuse the same id.
+    """
+    if facet is not None and facet not in ALL_FACETS:
+        raise ValueError(f"Invalid facet '{facet}'")
+
+    where = "WHERE facet_type = ?" if facet is not None else ""
+    params: Tuple[Any, ...] = (facet,) if facet is not None else ()
+
     with ws._lock:
-        if facet is not None:
-            if facet not in ALL_FACETS:
-                raise ValueError(f"Invalid facet '{facet}'")
+        out: List[MapPartitionGeoJSON] = []
+        for pack_id, schema in _map_schemas(ws):
             rows = ws._con.execute(
-                """
-                SELECT partition_id, facet_type, label_en, label_zh, layout_version,
-                       centroid_x, centroid_y, min_x, max_x, min_y, max_y,
-                       polygon_geojson, node_count
-                FROM kos_map_partitions
-                WHERE facet_type = ?
-                ORDER BY node_count DESC
-                """,
-                (facet,),
-            ).fetchall()
-        else:
-            rows = ws._con.execute(
-                """
-                SELECT partition_id, facet_type, label_en, label_zh, layout_version,
-                       centroid_x, centroid_y, min_x, max_x, min_y, max_y,
-                       polygon_geojson, node_count
-                FROM kos_map_partitions
-                ORDER BY facet_type, node_count DESC
-                """
+                _PARTITION_SQL.format(schema=schema, where=where),
+                params,
             ).fetchall()
 
-        out: List[MapPartitionGeoJSON] = []
-        for r in rows:
-            parsed = json.loads(r["polygon_geojson"])
-            if isinstance(parsed, dict) and "type" in parsed:
-                geom = parsed
-            elif isinstance(parsed, list):
-                # L1 stores closed ring [[x, y], ...]; normalize to standard GeoJSON Polygon
-                ring = parsed
-                if ring and isinstance(ring[0], list) and ring[0] and isinstance(ring[0][0], (int, float)):
-                    geom = {"type": "Polygon", "coordinates": [ring]}
+            for r in rows:
+                parsed = json.loads(r["polygon_geojson"])
+                if isinstance(parsed, dict) and "type" in parsed:
+                    geom = parsed
+                elif isinstance(parsed, list):
+                    # L1 stores closed ring [[x, y], ...]; normalize to standard GeoJSON Polygon
+                    ring = parsed
+                    if ring and isinstance(ring[0], list) and ring[0] and isinstance(ring[0][0], (int, float)):
+                        geom = {"type": "Polygon", "coordinates": [ring]}
+                    else:
+                        geom = {"type": "Polygon", "coordinates": ring}
                 else:
-                    geom = {"type": "Polygon", "coordinates": ring}
-            else:
-                geom = {"type": "Polygon", "coordinates": []}
-            out.append(
-                MapPartitionGeoJSON(
-                    partition_id=str(r["partition_id"]),
-                    facet_type=r["facet_type"],
-                    label_en=str(r["label_en"]),
-                    label_zh=r["label_zh"],
-                    layout_version=str(r["layout_version"]),
-                    centroid_x=float(r["centroid_x"]),
-                    centroid_y=float(r["centroid_y"]),
-                    min_x=float(r["min_x"]),
-                    max_x=float(r["max_x"]),
-                    min_y=float(r["min_y"]),
-                    max_y=float(r["max_y"]),
-                    node_count=int(r["node_count"]),
-                    geometry=geom,
+                    geom = {"type": "Polygon", "coordinates": []}
+                raw_id = str(r["partition_id"])
+                # Some packs already namespace their partition ids; only add the prefix
+                # when the id would otherwise be ambiguous with a core partition.
+                partition_id = raw_id
+                if pack_id != "core" and not raw_id.startswith(f"{pack_id}:"):
+                    partition_id = f"{pack_id}:{raw_id}"
+                out.append(
+                    MapPartitionGeoJSON(
+                        partition_id=partition_id,
+                        pack_id=pack_id,
+                        facet_type=r["facet_type"],
+                        label_en=str(r["label_en"]),
+                        label_zh=str(r["label_zh"]),
+                        layout_version=str(r["layout_version"]),
+                        centroid_x=float(r["centroid_x"]),
+                        centroid_y=float(r["centroid_y"]),
+                        min_x=float(r["min_x"]),
+                        max_x=float(r["max_x"]),
+                        min_y=float(r["min_y"]),
+                        max_y=float(r["max_y"]),
+                        node_count=int(r["node_count"]),
+                        geometry=geom,
+                    )
                 )
-            )
         return out

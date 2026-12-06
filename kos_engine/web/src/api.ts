@@ -32,6 +32,8 @@ export interface ViewportNode {
   source_id: string;
   license_spdx: string;
   dist_tier: string;
+  /** Provenance layer: "core" or the id of the attached extension pack. */
+  pack_id?: string;
 }
 
 export interface ViewportEdge {
@@ -53,6 +55,8 @@ export interface ViewportResponse {
 
 export interface MapPartition {
   partition_id: string;
+  /** "core" for the base layout, otherwise the id of the attached extension pack. */
+  pack_id?: string;
   facet_type: FacetType;
   label_en: string;
   label_zh?: string | null;
