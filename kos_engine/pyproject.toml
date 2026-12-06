@@ -16,7 +16,11 @@ dependencies = [
     "numpy>=1.26.0",
     "onnxruntime>=1.19.0",
     "tokenizers>=0.20.0",
-    "mcp>=1.8.0",
+    # Must match the version `uv.lock` resolves (2.3.0): the engine imports
+    # `mcp.server.mcpserver.MCPServer`, which only exists in mcp 2.x. A lower floor
+    # silently installs a tree the lock file never tested. Guarded by
+    # `tests/test_api_and_mcp.py::test_mcp_dependency_floor_matches_the_lock_file`.
+    "mcp>=2.3.0",
     "httpx>=0.27.0",
     "python-dateutil>=2.9.0",
 ]

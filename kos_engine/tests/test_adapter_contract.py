@@ -550,3 +550,24 @@ def test_fold_hub_edges_budgets_per_node_and_counts_only_hubs() -> None:
 
 
 
+
+def test_order_by_is_skipped_on_constant_info_content_tiers(workspace: KosWorkspace) -> None:
+    """A tier whose `info_content` is constant must not pay for an `ORDER BY` on it.
+
+    `lcsh` tier 3 is 275,230 nodes with exactly one `info_content` value, so sorting
+    them cannot change which nodes the tier budget keeps — yet SQLite still sorted the
+    whole matched set, and that sorter dominated a full-map T3 viewport. Core tier 3
+    carries 12,552 distinct values and must keep the ordering.
+    """
+    info = workspace.attach_extension("lcsh")
+    try:
+        assert 3 in info.tier_ic_flat, info.tier_ic_flat
+        assert 3 in workspace.flat_ic_tiers("lcsh")
+        assert 3 not in workspace.flat_ic_tiers("core")
+
+        vp = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=3, limit=2500)
+        deep_lcsh = [n for n in vp.nodes if n.pack_id == "lcsh" and n.min_zoom_tier == 3]
+        assert len(deep_lcsh) > 100, "the pack must still reach the T3 viewport"
+        assert len({n.info_content for n in deep_lcsh}) == 1
+    finally:
+        workspace.detach_extension("lcsh")

@@ -131,6 +131,8 @@ async def test_open_webui_filter_and_action_end_to_end(tmp_path: Path) -> None:
             confirm_body = {
                 "chat_id": "owui-e2e-1",
                 "metadata": {"title": "图谱与智能体架构"},
+                "tool_ids": ["server:mcp:human-kos-engine"],
+                "tools": [{"type": "function", "function": {"name": "kos_get_meta"}}],
                 "messages": [
                     {"role": "user", "content": f"/attach confirm PROCESS:{proc_node.node_id}"},
                 ],
@@ -138,6 +140,11 @@ async def test_open_webui_filter_and_action_end_to_end(tmp_path: Path) -> None:
             out_confirm = await filt.inlet(confirm_body, __event_emitter__=emitter)
             assert "Human KOS DB III 挂载成功" in out_confirm["messages"][0]["content"]
             assert bridge.get_stats()["mappings"] == 1
+            # BUG-09: the mount is already persisted, so the confirm turn runs tool-free --
+            # a model that keeps its tools can reach a write path on a turn that is
+            # supposed to be over.
+            assert out_confirm["tool_ids"] == []
+            assert out_confirm["tools"] == []
 
             # 3. Action function performs 2-hop traversal and emits exploration card
             act = action_mod.Action(http_client=client)

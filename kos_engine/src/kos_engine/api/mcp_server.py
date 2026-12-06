@@ -1,8 +1,18 @@
 """FastMCP Server (stdio + Streamable HTTP) with Open WebUI v0.13.4 MCP Apps support.
 
-Exposes L2 Adapter Contract v1.0 tools, L3 DB III `/attach` & controlled serendipity
-briefing tools, and the `ui://kos-engine/map` MCP App resource (`text/html;profile=mcp-app`,
-strictly < 5 MB and compliant with Open WebUI `utils/mcp/apps.py` CSP rules).
+Exposes the read-only L2 Adapter Contract v1.0 tools, the L3 `/attach` *proposal* tool and
+the controlled serendipity briefing tools, plus the `ui://kos-engine/map` MCP App resource
+(`text/html;profile=mcp-app`, strictly < 5 MB, compliant with Open WebUI
+`utils/mcp/apps.py` CSP rules).
+
+This surface deliberately contains **no** DB III write tool. A model-driven session write
+(`kos_attach_session`) used to live here, and live testing showed what that means: during
+`/attach confirm` the model called it with the same ten anchors and persisted a *second*
+session (`source_client="chat"`), quietly duplicating the user's mount. `/attach` requires
+an explicit human confirmation, so session persistence stays on the human-driven paths
+only -- the `/attach confirm` Filter (which calls `POST /v1/bridge/attach/confirm`) and
+that same HTTP route. Do not re-add a write tool here: the model is a caller, not a
+confirmer.
 """
 
 from __future__ import annotations
@@ -16,9 +26,8 @@ try:
 except ImportError:  # pragma: no cover - fallback for mcp<2
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
-from kos_engine.bridge.attach import confirm_attach, propose_attach
+from kos_engine.bridge.attach import propose_attach
 from kos_engine.bridge.db import PersonalBridgeDB
-from kos_engine.bridge.models import AttachConfirmRequest, FacetBinding, SessionInput
 from kos_engine.bridge.serendipity import compute_topic_collections, generate_serendipity_briefing
 from kos_engine.core.models import ALL_FACETS, FacetType, RetrievalMode
 from kos_engine.core.workspace import KosWorkspace
@@ -191,28 +200,6 @@ def create_mcp_server(
         """Inspect SPDX provenance, ShareAlike (dist_ext_sa), and local_only compliance notices."""
         report = workspace.inspect_license_boundary(node_ids=node_ids, pack_ids=pack_ids)
         return report.model_dump_json()
-
-    @mcp.tool()
-    def kos_attach_session(
-        source_client: str,
-        external_session_id: str,
-        title: str,
-        content_text: str,
-        bindings: List[Dict[str, Any]],
-    ) -> str:
-        """Validate selected 5-facet bindings against L1 and persist session mapping into DB III."""
-        parsed_bindings = [FacetBinding(**b) for b in bindings]
-        req = AttachConfirmRequest(
-            session=SessionInput(
-                source_client=source_client,
-                external_session_id=external_session_id,
-                title=title,
-                content_text=content_text,
-            ),
-            bindings=parsed_bindings,
-        )
-        res = confirm_attach(workspace, bridge_db, req)
-        return res.model_dump_json()
 
     @mcp.tool()
     def kos_generate_serendipity_briefing(

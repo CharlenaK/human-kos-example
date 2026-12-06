@@ -125,11 +125,15 @@ async def test_mcp_tools_and_mcp_app_resource(env) -> None:
         "kos_search_all_facets",
         "kos_traverse_multi_hop",
         "kos_inspect_provenance",
-        "kos_attach_session",
         "kos_generate_serendipity_briefing",
         "kos_open_map",
     ):
         assert expected in tool_names
+
+    # BUG-09: no model-callable DB III write may exist. `/attach` requires an explicit
+    # human confirmation, and a live run showed the model using this tool during
+    # `/attach confirm` to persist a second session behind the user's back.
+    assert "kos_attach_session" not in tool_names
 
     # Verify MCP App tool metadata matches Open WebUI utils/mcp/apps.py contract
     open_map_tool = next(t for t in tools if t.name == "kos_open_map")

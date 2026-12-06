@@ -46,9 +46,11 @@
 ## 日常使用示例
 
 - 对话内输入 `/attach 知识图谱与认知科学` → Filter 调用 `kos-engine` 返回严格隔离的五维候选列表；
-- 勾选确认后输入 `/attach confirm DOMAIN:oa:T10001 PROCESS:ccs:10010147` → 经 L1 校验后写入独立可写 DB III（`personal_bridge.sqlite`）；
+- 勾选确认后输入 `/attach confirm DOMAIN:oa:T10001 PROCESS:ccs:10010147` → 经 L1 校验后写入独立可写 DB III（`personal_bridge.sqlite`）；该回合会剥掉工具面，写库只发生一次；
 - 点消息工具栏的 **Human KOS Topological Explore Action** → 沿边 2-hop 展开，并在消息里追加「沿边拓扑探索摘要」；
-- 让模型调用 MCP 工具 `kos_open_map` → 在 Open WebUI 并行 Tab / MCP App 沙箱 iframe 中渲染交互式 2D 知识世界地图（点击节点可回调 `openwebui.sendMessage()` 发起新探索）。
+- 让模型调用 MCP 工具 `kos_open_map` → 在 Open WebUI 并行 Tab / MCP App 沙箱 iframe 中渲染交互式 2D 知识世界地图（面板会先完成 MCP Apps 握手，宿主不再显示「App did not initialize」；点击节点可回调 `openwebui.sendMessage()` 发起新探索）。
+
+> MCP 工具面里**没有**任何 DB III 写工具：模型只能提议与检索，落库一律走 `/attach confirm`（Filter）或 `POST /v1/bridge/attach/confirm` 这两条人工确认路径。
 
 ## 删除会话与 DB III 的一致性
 
