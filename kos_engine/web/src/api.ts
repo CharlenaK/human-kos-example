@@ -174,6 +174,8 @@ export const kosApi = {
       };
       available_extensions: string[];
       attached_extensions?: Record<string, { share_alike: boolean; local_only: boolean }>;
+      /** pack_id -> 【中文全称（英文缩写）】; pack ids are storage keys, not reader-facing names. */
+      extension_labels?: Record<string, string>;
     }>("/v1/meta"),
 
   attachExtension: (pack_id: string) =>

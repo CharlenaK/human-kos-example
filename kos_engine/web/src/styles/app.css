@@ -202,6 +202,13 @@ body {
   background: var(--kos-surface-hover);
 }
 
+/* 2-hop expansion is a toggle: while an overlay is drawn the button is the way out of it. */
+.kos-btn-secondary.is-active {
+  background: var(--kos-surface-hover);
+  border-color: var(--kos-accent);
+  color: var(--kos-accent);
+}
+
 .kos-btn-ghost {
   border: 0;
   background: transparent;

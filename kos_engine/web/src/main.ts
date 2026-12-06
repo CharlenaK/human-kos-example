@@ -80,6 +80,10 @@ async function bootstrap(): Promise<void> {
   let selectedNodeId: string | null = null;
   let selectedNodeLabel = "";
   let includeNegativeEdges = false;
+  // The node whose 2-hop overlay is currently drawn, or null. Only one overlay exists at
+  // a time: expanding another node replaces it and selecting another node clears it.
+  let traversalNodeId: string | null = null;
+  const expandBtn = document.getElementById("btn-expand-2hop") as HTMLButtonElement | null;
 
   const map = new KnowledgeWorldMap(
     sigmaEl,
@@ -173,6 +177,14 @@ async function bootstrap(): Promise<void> {
   const extAnchor = document.getElementById("btn-reset-camera");
   type MetaPayload = Awaited<ReturnType<typeof kosApi.getMeta>>;
 
+  // Pack ids (`aat`, `cn_rel`) are storage keys, not names a reader can interpret.
+  // The engine ships `pack_id -> 【中文全称（英文缩写）】`; fall back to the raw id only
+  // if an unlabelled pack shows up, so a new pack is obviously unlabelled rather than
+  // silently misnamed.
+  function packLabel(meta: MetaPayload, packId: string): string {
+    return meta.extension_labels?.[packId] || packId;
+  }
+
   // The ShareAlike attribution notice is a STANDING row, never an append-only
   // toast: it is always present in the DOM and its text is re-derived from
   // `/v1/meta` on every render. Mounting or unmounting therefore only changes
@@ -198,7 +210,7 @@ async function bootstrap(): Promise<void> {
     packsEl.textContent = "";
     for (const packId of saPacks) {
       const item = document.createElement("li");
-      item.textContent = packId;
+      item.textContent = packLabel(meta, packId);
       packsEl.appendChild(item);
     }
     packsEl.classList.toggle("is-hidden", saPacks.length === 0);
@@ -227,11 +239,13 @@ async function bootstrap(): Promise<void> {
     }
     for (const packId of packs) {
       const attached = meta.attached_extensions?.[packId];
+      const label = packLabel(meta, packId);
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "kos-chip-sm";
       btn.dataset.ext = packId;
-      btn.textContent = attached?.share_alike ? `${packId} (SA)` : packId;
+      btn.textContent = attached?.share_alike ? `${label} · SA` : label;
+      btn.title = packId;
       if (attached) btn.classList.add("is-active");
       btn.addEventListener("click", async () => {
         const mounted = btn.classList.contains("is-active");
@@ -239,10 +253,10 @@ async function bootstrap(): Promise<void> {
         try {
           if (mounted) {
             await kosApi.detachExtension(packId);
-            showToast(`已卸载扩展包 ${packId}`);
+            showToast(`已卸载扩展包 ${label}`);
           } else {
             await kosApi.attachExtension(packId);
-            showToast(`已按需挂载只读扩展包 ${packId}`);
+            showToast(`已按需挂载只读扩展包 ${label}`);
           }
           // Re-render the whole bar (and the standing ShareAlike notice) from
           // `/v1/meta` so chip state and the licence notice share one source of
@@ -321,6 +335,12 @@ async function bootstrap(): Promise<void> {
 
   // Node Inspector Drawer
   async function openInspector(nodeId: string): Promise<void> {
+    // The 2-hop overlay always describes the node in the drawer; moving to another node
+    // retires the previous one instead of leaving two highlights on the map.
+    if (traversalNodeId !== null && traversalNodeId !== nodeId) {
+      map.clearTraversal();
+      setExpandButtonState(null);
+    }
     selectedNodeId = nodeId;
     drawerEl.classList.remove("is-hidden");
     drawerTitle.textContent = "加载概念详情…";
@@ -416,11 +436,28 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  document.getElementById("btn-expand-2hop")?.addEventListener("click", async () => {
+  // 2-hop expansion is a toggle: the same button cancels it, and expanding a second node
+  // replaces the first rather than stacking another overlay on the map.
+  function setExpandButtonState(nodeId: string | null): void {
+    traversalNodeId = nodeId;
+    if (!expandBtn) return;
+    expandBtn.textContent = nodeId ? "取消展开 (2-hop)" : "沿边展开 (2-hop)";
+    expandBtn.classList.toggle("is-active", nodeId !== null);
+    expandBtn.setAttribute("aria-pressed", nodeId ? "true" : "false");
+  }
+
+  expandBtn?.addEventListener("click", async () => {
     if (!selectedNodeId) return;
+    if (traversalNodeId === selectedNodeId) {
+      map.clearTraversal();
+      setExpandButtonState(null);
+      showToast("已取消沿边展开");
+      return;
+    }
     try {
       const sub = await kosApi.traverse([selectedNodeId], 2, includeNegativeEdges);
       map.overlayTraversal(sub);
+      setExpandButtonState(selectedNodeId);
       updateComplianceBanner(sub.license_boundary);
       showToast(`已在地图高亮 ${sub.nodes.length} 节点 / ${sub.edges.length} 边（2-hop）`);
     } catch (err) {
