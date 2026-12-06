@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 
 MAX_VIEWPORT_LIMIT = 5000
 MAX_VIEWPORT_EDGES = 3000
+# Per-node fan budget: a node is drawn with at most this many incident edges. Around 30
+# rays still read as a fan you can trace; past ~40 it reads as a scribble, and the named
+# offenders on the map are `unesco:ROOT` (585), `glotto:ROOT` (73) and `onet:ROOT` (41).
+MAX_NODE_EDGES = 32
 
 # Frozen layout domain (see `layout_version`), used to pick a scan strategy.
 _WORLD_SPAN = 10000.0
@@ -88,6 +92,36 @@ _PARTITION_SQL = """
     {where}
     ORDER BY facet_type, node_count DESC
 """
+
+
+def _fold_hub_edges(edges: List[ViewportEdge]) -> Tuple[List[ViewportEdge], int]:
+    """Drop every edge incident to a node drawn with more than `MAX_NODE_EDGES` edges.
+
+    Vocabulary anchors are the worst offenders -- `oac:ROOT` has 10,000 `skos:broader`
+    children, `lcsh:ROOT` 275,230, `unesco:ROOT` 585, `onet:ROOT` 41 -- but the rule is
+    not about anchors: a taxonomy branch wired to 380 of its children (`glotto:book1242`)
+    or 1,283 (`lcsh:sh85088084`) scribbles just as badly, and those are ordinary concepts.
+    What hurts is the fan size, so that is what gets budgeted. The node itself stays on
+    the map as a point; only the star collapses, and the inspector still lists the
+    neighbours on demand.
+
+    Folding is viewport-relative, which is the point: zoomed into one branch, the same
+    node has a handful of neighbours in view and keeps its edges.
+
+    One pass is exact: every node above the budget is folded at once, and folding only
+    removes edges, so no surviving node can rise above the budget afterwards. Sound
+    against the `MAX_VIEWPORT_EDGES` fetch cap, because a node is folded only once the
+    edges already fetched exceed the budget -- truncation can leave a hub unfolded, but
+    can never fold a node that reads fine.
+    """
+    degree: Dict[str, int] = {}
+    for edge in edges:
+        degree[edge.source_id] = degree.get(edge.source_id, 0) + 1
+        degree[edge.target_id] = degree.get(edge.target_id, 0) + 1
+    hubs = {node_id for node_id, count in degree.items() if count > MAX_NODE_EDGES}
+    if not hubs:
+        return edges, 0
+    return [e for e in edges if e.source_id not in hubs and e.target_id not in hubs], len(hubs)
 
 
 def _map_schemas(ws: "KosWorkspace") -> List[Tuple[str, str]]:
@@ -178,7 +212,13 @@ def query_viewport(
         for tier_index, tier in enumerate(range(tier_count)):
             if used >= effective_limit:
                 break
+            # `quota` is a share of the remaining budget for the tier as a whole, not a
+            # per-pack cap: `LIMIT quota` applies inside each pack query, so N mounted
+            # packs used to hand the tier up to N * quota nodes. With ten packs tier 1
+            # swallowed the whole budget and tier 3 never ran (T2 and T3 rendered the
+            # same nodes, and lcsh/dila/periodo were invisible at every zoom).
             quota = max(1, (effective_limit - used) // (tier_count - tier_index))
+            tier_stop = min(effective_limit, used + quota)
 
             per_pack: List[List[Tuple[str, Any]]] = []
             for pack_id, schema in schemas:
@@ -195,7 +235,7 @@ def query_viewport(
             # pack may re-ship nodes the core pack already embeds as bridge seeds (e.g.
             # `compendium` vs core's `comp:*` anchors) and node ids are the client graph key.
             rank = 0
-            while used < effective_limit:
+            while used < tier_stop:
                 progressed = False
                 for candidates in per_pack:
                     if rank >= len(candidates):
@@ -208,7 +248,7 @@ def query_viewport(
                     seen_node_ids.add(node_id)
                     selected.append((pack_id, row))
                     used += 1
-                    if used >= effective_limit:
+                    if used >= tier_stop:
                         break
                 if not progressed:
                     break
@@ -247,11 +287,14 @@ def query_viewport(
                 if len(edges) >= MAX_VIEWPORT_EDGES:
                     break
 
+        edges, folded_hub_nodes = _fold_hub_edges(edges)
+
         return ViewportResponse(
             bbox=(min_x, max_x, min_y, max_y),
             zoom_tier=zoom_tier,
             total_returned=len(nodes),
             truncated=truncated,
+            folded_hub_nodes=folded_hub_nodes,
             nodes=nodes,
             edges=edges,
         )

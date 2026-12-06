@@ -432,3 +432,99 @@ def test_lod_tier_budget_keeps_deep_tiers_and_packs_visible(workspace: KosWorksp
         assert any(n.pack_id == "core" for n in merged.nodes)
     finally:
         workspace.detach_extension("lcsh")
+
+
+def test_tier_budget_is_a_tier_cap_not_a_per_pack_cap(workspace: KosWorkspace) -> None:
+    """With many packs mounted, tier 1 must not swallow the budget and leave tier 3 empty.
+
+    `LIMIT quota` runs inside each per-pack query, so ten mounted packs could hand one
+    tier up to ten times its share. Tier 1 then consumed the whole budget and T2/T3
+    rendered the same nodes: no tier-3 node and no lcsh/dila/periodo point was ever
+    drawn, at any zoom.
+    """
+    mounted = ["unesco", "lcsh", "compendium", "glottolog"]
+    try:
+        for pack_id in mounted:
+            if pack_id not in workspace.active_packages:
+                workspace.attach_extension(pack_id)
+
+        vp3 = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=3, limit=2500)
+        tiers = {n.min_zoom_tier for n in vp3.nodes}
+        assert tiers == {0, 1, 2, 3}, f"every LoD tier needs a seat, got {tiers}"
+        assert vp3.total_returned == 2500
+
+        # No tier may exceed its share of the budget that is still unspent when it runs.
+        # The per-pack-cap bug let tier 1 take ~4x its share (825 of 2500 -> 1274).
+        counts = {tier: sum(1 for n in vp3.nodes if n.min_zoom_tier == tier) for tier in range(4)}
+        spent = 0
+        for tier in range(4):
+            share = max(1, (2500 - spent) // (4 - tier))
+            assert counts[tier] <= share, f"tier {tier} took {counts[tier]} of its {share} seats"
+            spent += counts[tier]
+        assert counts[3] > 100, "tier 3 must keep a real share at T3"
+
+        # Every mounted pack that populates tier 3 must actually be represented there.
+        deep_packs = {
+            n.pack_id for n in vp3.nodes if n.min_zoom_tier == 3 and n.pack_id != "core"
+        }
+        assert {"lcsh", "compendium"} <= deep_packs, f"deep tiers starved: {deep_packs}"
+    finally:
+        for pack_id in mounted:
+            if pack_id in workspace.active_packages:
+                workspace.detach_extension(pack_id)
+
+
+def test_tier0_anchor_fan_is_folded_out_of_the_edge_layer(workspace: KosWorkspace) -> None:
+    """A hub keeps its point but loses its fan, so the map stops looking like a scribble.
+
+    `unesco:ROOT` alone contributed 585 of the 1,393 edges in a full-map T1 viewport
+    (42%), all one star, and `oac:ROOT` carries 10,000 children. The fan states
+    membership, which the Voronoi partition and the extension bar already show, so it is
+    the single largest source of visual noise on the map.
+    """
+    try:
+        for pack_id in list(workspace.active_packages):
+            if pack_id != "core":
+                workspace.detach_extension(pack_id)
+        workspace.attach_extension("unesco")
+
+        vp1 = workspace.query_viewport((0, 0, 10000, 10000), zoom_tier=1, limit=2500)
+        degree: dict = {}
+        for edge in vp1.edges:
+            degree[edge.source_id] = degree.get(edge.source_id, 0) + 1
+            degree[edge.target_id] = degree.get(edge.target_id, 0) + 1
+        assert vp1.edges
+        assert max(degree.values()) <= 40, f"a hub survived the fold: {max(degree.values())}"
+        assert vp1.folded_hub_nodes > 0
+        # The hub itself is still a node on the map; only its edges are gone.
+        assert any(n.node_id == "unesco:ROOT" for n in vp1.nodes)
+        assert "unesco:ROOT" not in degree
+    finally:
+        if "unesco" in workspace.active_packages:
+            workspace.detach_extension("unesco")
+
+
+def test_fold_hub_edges_budgets_per_node_and_counts_only_hubs() -> None:
+    """Unit-level check of the fold: a fan over budget goes, everything else stays."""
+    from kos_engine.core.models import ViewportEdge
+    from kos_engine.core.spatial import MAX_NODE_EDGES, _fold_hub_edges
+
+    def edge(src: str, dst: str) -> ViewportEdge:
+        return ViewportEdge(source_id=src, target_id=dst, relation_type="skos:broader", weight=1.0)
+
+    # A 60-leaf star on `hub`, plus a readable 5-edge chain and a fan exactly on budget.
+    star = [edge(f"leaf{i}", "hub") for i in range(60)]
+    chain = [edge(f"c{i}", f"c{i + 1}") for i in range(5)]
+    on_budget = [edge(f"ok{i}", "edge-of-budget") for i in range(MAX_NODE_EDGES)]
+    kept, folded = _fold_hub_edges([*star, *chain, *on_budget])
+    assert folded == 1
+    assert not any("hub" in (e.source_id, e.target_id) for e in kept)
+    assert len(kept) == len(chain) + MAX_NODE_EDGES
+
+    # One edge over the budget folds just as hard.
+    over = [edge(f"no{i}", "over-budget") for i in range(MAX_NODE_EDGES + 1)]
+    assert _fold_hub_edges(over) == ([], 1)
+    assert _fold_hub_edges([]) == ([], 0)
+
+
+
