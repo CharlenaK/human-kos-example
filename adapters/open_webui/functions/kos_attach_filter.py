@@ -3,7 +3,7 @@ title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
 version: 0.1.0
 license: MIT
-description: Zero-fork Open WebUI v0.13.4 Filter Function that intercepts /attach commands, queries standalone kos-engine for strictly isolated 5-facet candidates, and writes confirmed anchors to DB III (personal_bridge.sqlite).
+description: Zero-fork Open WebUI v0.13.5 Filter Function that intercepts /attach commands, queries standalone kos-engine for strictly isolated 5-facet candidates, and writes confirmed anchors to DB III (personal_bridge.sqlite).
 """
 
 from __future__ import annotations
@@ -20,6 +20,12 @@ _ATTACH_CONFIRM_RE = re.compile(r"^/attach\s+confirm\s+(.+)$", re.IGNORECASE | r
 _ATTACH_GC_RE = re.compile(r"^/attach\s+gc(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _ATTACH_PROPOSE_RE = re.compile(r"^/attach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _FACET_ORDER = ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE")
+
+# Open WebUI keeps incognito chats out of the chat list: v0.13.5 uses `temporary:` and
+# older versions used `local:`. A /attach done in such a chat therefore writes a DB III
+# row that `Chats.get_chat_list_by_user_id()` can never return, so the `/attach gc scan`
+# diff must not read it as "the source chat was deleted" (BUG-10).
+_UNLISTED_CHAT_ID_PREFIXES = ("temporary:", "local:")
 
 # Appended to every system message on the deterministic /attach gc paths. A Filter's
 # inlet runs BEFORE the model, so any tool result the model can fetch already reflects
@@ -395,11 +401,14 @@ class Filter:
             await self._emit_status(emitter, "无法读取会话列表，未做标记", done=True)
             return
 
+        # Incognito chats are alive but unlistable, so they join the "still here" side of
+        # the diff instead of being condemned by it (BUG-10).
+        unlisted = await self._unlisted_session_ids()
         result = await self._post_json(
             "/v1/bridge/sessions/reconcile",
             {
                 "source_client": "open_webui",
-                "known_external_ids": sorted(known),
+                "known_external_ids": sorted(known | unlisted),
                 "mark_dangling": True,
                 "commit": False,
             },
@@ -414,6 +423,10 @@ class Filter:
             f"- Open WebUI 现存会话：{len(known)} 条",
             f"- 本次新增标记：{marked} 条",
         ]
+        if unlisted:
+            lines.append(
+                f"- 另有 {len(unlisted)} 条临时会话（以 temporary: / local: 开头）未列入会话清单，已按存活处理、不参与判删"
+            )
         if orphans:
             lines.append("")
             lines.append("已标记为「源会话已删除」（未删除，需人工确认）：")
@@ -478,6 +491,33 @@ class Filter:
         except Exception:
             return None
         return ids
+
+    async def _unlisted_session_ids(self) -> set:
+        """DB III ids whose chat the host can never list, so the diff must treat them as live.
+
+        Reading DB III is a different question from reading the chat list: an incognito
+        chat is alive but unlistable, and diffing on the list alone would mark every
+        `/attach` performed in one as a lost session (BUG-10). A DB III read failure
+        returns an empty set, i.e. the scan keeps its previous behaviour rather than
+        vouching for rows it could not check.
+        """
+        try:
+            rows = await self._request_json(
+                "GET",
+                "/v1/bridge/sessions",
+                # The engine caps this list at 500 per call (Query(..., le=500)).
+                params={"source_client": "open_webui", "limit": 500},
+            )
+        except Exception:
+            return set()
+        if not isinstance(rows, list):
+            return set()
+        unlisted = set()
+        for row in rows:
+            external = str((row or {}).get("external_session_id") or "")
+            if external.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+                unlisted.add(external)
+        return unlisted
 
     async def inlet(
         self,
