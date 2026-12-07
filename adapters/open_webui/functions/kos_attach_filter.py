@@ -187,6 +187,16 @@ class Filter:
             default=False,
             description="Optional silent read-only 5-facet grounding without /attach prefix",
         )
+        unlisted_session_ttl_days: int = Field(
+            default=30,
+            ge=0,
+            le=3650,
+            description=(
+                "Days a temporary:/local: chat may stay in DB III before `/attach gc scan` marks it "
+                "for review. The pass only marks; `/attach gc confirm` still owns the delete. "
+                "0 disables the TTL pass"
+            ),
+        )
 
     class UserValves(BaseModel):
         enabled: bool = Field(default=True, description="Enable /attach filter for this user")
@@ -279,14 +289,14 @@ class Filter:
             )
             if not rows:
                 empty_note = (
-                    "DB III 当前没有待清理记录：本 Client 未报告任何已删除会话。"
+                    "DB III 当前没有待清理记录：本 Client 未报告任何已删除会话，也没有超过 TTL 的临时会话。"
                     "若刚刚删过会话，请确认 Event 函数 `Chat Delete Sync` 已启用。"
                 )
                 messages.insert(0, {"role": "system", "content": f"[Human KOS /attach gc] {empty_note}"})
                 await publish(f"**Human KOS 插件输出（非模型生成）**\n\n{empty_note}")
                 await self._emit_status(emitter, "DB III 无待清理记录", done=True)
                 return
-            lines = ["[Human KOS /attach gc 待清理清单（源会话已从 Open WebUI 删除）]", ""]
+            lines = ["[Human KOS /attach gc 待清理清单（源会话已删除，或临时会话已超过 TTL）]", ""]
             for row in rows[:30]:
                 lines.append(
                     f"- `{row.get('session_uid')}` {row.get('title', '')}"
@@ -388,6 +398,10 @@ class Filter:
         therefore never shows up in `/attach gc`. This pass diffs DB III against
         the user's live chat ids and only *marks* — deleting stays behind the
         existing `confirm` step.
+
+        Incognito chats are spared by that diff (BUG-10) and would therefore never be
+        reclaimable, so the same scan ages them out by TTL (IMPR-14): expired ones are
+        marked, which feeds the very same review-and-confirm path.
         """
         known = await self._known_chat_ids(user)
         if known is None:
@@ -417,6 +431,12 @@ class Filter:
         marked = int(result.get("newly_marked") or 0)
         orphans = list(result.get("orphans") or [])
 
+        # The same scan ages out the rows it deliberately spared (IMPR-14). Marking
+        # only: `/attach gc` lists them and `confirm` is still the delete step.
+        ttl = await self._expire_unlisted_sessions()
+        expired = [str(uid) for uid in (ttl.get("expired") or [])]
+        renewed = [str(uid) for uid in (ttl.get("renewed") or [])]
+
         lines = [
             "[Human KOS /attach gc scan 对账结果]",
             f"- DB III 中本 Client 会话：{scanned} 条",
@@ -425,8 +445,21 @@ class Filter:
         ]
         if unlisted:
             lines.append(
-                f"- 另有 {len(unlisted)} 条临时会话（以 temporary: / local: 开头）未列入会话清单，已按存活处理、不参与判删"
+                f"- 另有 {len(unlisted)} 条临时会话（以 temporary: / local: 开头）未列入会话清单，"
+                "未超期前按存活处理、不参与判删"
             )
+        if ttl.get("enabled") and ttl.get("error"):
+            lines.append(f"- 临时会话 TTL：检查失败（{ttl['error']}），本次没有标记任何记录")
+        elif ttl.get("enabled"):
+            ttl_line = (
+                f"- 临时会话 TTL：超过 {int(ttl.get('ttl_days') or 0)} 天未使用的临时会话，"
+                f"本次新增标记 {len(expired)} 条"
+            )
+            if renewed:
+                ttl_line += f"；另有 {len(renewed)} 条在标记后又有 `/attach`，已撤回标记"
+            lines.append(ttl_line)
+        else:
+            lines.append("- 临时会话 TTL：已在 Valve `unlisted_session_ttl_days` 中关闭（0 = 永不回收）")
         if orphans:
             lines.append("")
             lines.append("已标记为「源会话已删除」（未删除，需人工确认）：")
@@ -434,11 +467,19 @@ class Filter:
                 lines.append(f"- `{uid}`")
             if len(orphans) > 10:
                 lines.append(f"- …另有 {len(orphans) - 10} 条")
+        if expired:
+            lines.append("")
+            lines.append("以下临时会话超过 TTL，同样只标记、未删除：")
+            for uid in expired[:10]:
+                lines.append(f"- `{uid}`")
+            if len(expired) > 10:
+                lines.append(f"- …另有 {len(expired) - 10} 条")
+        if orphans or expired:
             lines.append("")
             lines.append("现在可以输入 `/attach gc` 查看清单，再用 `/attach gc confirm …` 清理。")
         else:
             lines.append("")
-            lines.append("DB III 与 Open WebUI 会话列表一致，没有漏标记录。")
+            lines.append("DB III 与 Open WebUI 会话列表一致，没有漏标或超期记录。")
         report = "\n".join(lines)
 
         messages.insert(
@@ -454,7 +495,10 @@ class Filter:
             },
         )
         await publish("**Human KOS 插件输出（非模型生成）**\n\n" + report)
-        await self._emit_status(emitter, f"对账完成：新增标记 {marked} 条", done=True)
+        status = f"对账完成：新增标记 {marked} 条"
+        if expired:
+            status += f"，另有 {len(expired)} 条临时会话超期"
+        await self._emit_status(emitter, status, done=True)
 
     async def _known_chat_ids(
         self, user: Optional[Dict[str, Any]]
@@ -500,6 +544,11 @@ class Filter:
         `/attach` performed in one as a lost session (BUG-10). A DB III read failure
         returns an empty set, i.e. the scan keeps its previous behaviour rather than
         vouching for rows it could not check.
+
+        Marked rows stay on the live side too. The TTL pass (IMPR-14) is a second,
+        independent rule; letting the diff condemn a TTL-marked row would relabel it as
+        "the source chat was deleted" and would also re-mark it right after the TTL pass
+        withdrew a stale mark (a chat that was used again is alive by definition).
         """
         try:
             rows = await self._request_json(
@@ -518,6 +567,48 @@ class Filter:
             if external.startswith(_UNLISTED_CHAT_ID_PREFIXES):
                 unlisted.add(external)
         return unlisted
+
+    async def _expire_unlisted_sessions(self) -> Dict[str, Any]:
+        """Apply the TTL of the sessions the diff has to spare; never delete them.
+
+        These rows are spared by the scan diff on purpose, so without a TTL of their own
+        nothing could ever reclaim them (BUG-10's known cost, withdrawn by IMPR-14).
+        A failure or a disabled TTL keeps the rest of the scan intact: the caller only
+        loses one report line.
+        """
+        ttl = int(getattr(self.valves, "unlisted_session_ttl_days", 0) or 0)
+        if ttl <= 0:
+            return {"enabled": False, "ttl_days": 0, "marked": 0, "cleared": 0, "expired": [], "renewed": []}
+        try:
+            result = await self._post_json(
+                "/v1/bridge/sessions/expire-unlisted",
+                {
+                    "source_client": "open_webui",
+                    "ttl_days": float(ttl),
+                    "external_id_prefixes": list(_UNLISTED_CHAT_ID_PREFIXES),
+                },
+            )
+        except Exception as exc:
+            return {
+                "enabled": True,
+                "ttl_days": ttl,
+                "error": str(exc)[:160],
+                "marked": 0,
+                "cleared": 0,
+                "expired": [],
+                "renewed": [],
+            }
+        if not isinstance(result, dict):
+            return {
+                "enabled": True,
+                "ttl_days": ttl,
+                "error": "返回格式不可识别",
+                "marked": 0,
+                "cleared": 0,
+                "expired": [],
+                "renewed": [],
+            }
+        return {"enabled": True, "ttl_days": ttl, **result}
 
     async def inlet(
         self,

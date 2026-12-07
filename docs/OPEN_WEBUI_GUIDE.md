@@ -256,6 +256,8 @@ DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂
 
 > 事件是「删除之后」的通知，且 kos-engine 没启动时会被静默丢弃。所以停机期间删掉的会话，先输入 `/attach gc scan` 对账：Filter 直接读本用户的会话列表，与 DB III 里 `source_client=open_webui` 的记录做差集，**只标记、不删除**；标记后再用 `/attach gc` 查看、`/attach gc confirm …` 清理。读不到会话列表时它会明确报错并保持账本不动。
 
+> **临时会话有单独的期限**。Open WebUI 的临时会话（`temporary:`，旧版 `local:`）不会出现在会话列表里，所以对账时按「存活」处理——否则在临时会话里做的每次 `/attach` 都会被误判成源会话已删除。代价是这类记录不会因差集而被判删，因此由 Filter Valve `unlisted_session_ttl_days`（默认 `30` 天）兜底：超过该天数没再 `/attach` 的临时会话，下一次 `/attach gc scan` 会把它**标记**为待清理（同样只标记、不删除），之后照常 `/attach gc` 查看、`/attach gc confirm …` 回收；若它在被标记之后又发生过 `/attach`，下一次 `scan` 会撤回标记（它仍活着），按当时的年龄重新判定。设为 `0` 表示关闭这条检查、临时会话永久保留。该检查只在 `/attach gc scan` 时执行，不跑后台定时任务。
+
 > 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。
 
 ---
@@ -323,6 +325,7 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 | 控制台点「删除」没反应 | 第一次点击只进入「确认删除」待命态 | 再点一次同一按钮 |
 | 删除或 `/attach gc` 报 404 / 405 | kos-engine 还是旧进程，没有新路由 | 用最新代码重启 `kos-engine serve` |
 | 删了会话，DB III 里还在 | Event 函数未启用，或当时 kos-engine 没在跑 | 启用 `Chat Delete Sync`；历史记录用 `/attach gc` 补 |
+| `/attach gc` 里出现很久以前临时会话的记录 | 临时会话不会进会话列表，超过 `unlisted_session_ttl_days`（默认 30 天）由 TTL 兜底标记 | 这不是误报；数据仍在，只有 `/attach gc confirm …` 才会删除。不需要这条检查就把 Valve 设为 `0` |
 
 ---
 
