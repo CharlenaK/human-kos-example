@@ -79,3 +79,13 @@
 - Valve 是整体覆盖式写入：通过 `POST /api/v1/functions/id/<id>/valves/update` 只发一个键会清掉其余键，必须发送完整的 Valve 字典。
 
 > 事件是「删除后」通知且失败只写日志，因此 kos-engine 停机期间漏收的事件需要靠 `/attach gc scan` 或 `POST /v1/bridge/sessions/reconcile` 补齐。实测确认：停机期间删掉的会话不会自动变成 `dangling`；`scan` 用当前会话 id 做差集后标记，随后 `/attach gc` 就能列出并清理。`scan` 只标记不删除，且读不到会话列表时（例如宿主内部接口不可用）会明确报错并保持账本不动。
+
+### 临时会话的 TTL（`unlisted_session_ttl_days`）
+
+Open WebUI 的临时会话（v0.13.5 的 `temporary:`、旧版的 `local:`）不会出现在 `Chats.get_chat_list_by_user_id()` 里，因此对账时必须按「存活」处理，否则在临时会话里做的每一次 `/attach` 都会被误判成「源会话已删除」（见 `BUG-10`）。代价是这类记录永远不会被差集判删，所以给了它们一条独立的期限：
+
+- Filter Valve `unlisted_session_ttl_days`（默认 `30`）：超过该天数没有再次 `/attach` 的临时会话，下一次 `/attach gc scan` 会把它**标记**为待清理；
+- 标记仍然只标记——随后照常 `/attach gc` 查看、`/attach gc confirm …` 删除；
+- 若被标记的临时会话之后又发生过 `/attach`（说明它仍活着），下一次 `scan` 会**撤回标记**；此后按当时的年龄重新判定；
+- 设为 `0` 则关闭该检查，临时会话永久保留（差集仍不判删）；
+- 触发时机是 `/attach gc scan`（或直接 `POST /v1/bridge/sessions/expire-unlisted`），不跑后台定时任务。

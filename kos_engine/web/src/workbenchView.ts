@@ -237,7 +237,7 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
       .map((m) => `<span class="kos-badge-neutral">${escapeHtml(m.facet_type)}: ${escapeHtml(m.canonical_label)}</span>`)
       .join(" ");
     const danglingBadge = s.dangling_at
-      ? `<span class="kos-badge-neutral" title="源客户端已报告该会话被删除">源会话已删除</span>`
+      ? `<span class="kos-badge-neutral" title="源客户端已报告该会话被删除，或临时会话（temporary:/local:）已超过 TTL">源会话已删除</span>`
       : "";
 
     const main = document.createElement("div");

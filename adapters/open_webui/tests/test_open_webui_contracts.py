@@ -407,6 +407,141 @@ async def test_attach_gc_scan_marks_lost_events_without_deleting(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_attach_gc_scan_ages_out_unlisted_sessions(tmp_path: Path) -> None:
+    """IMPR-14: the rows the scan has to spare get a TTL, and expiry still only marks.
+
+    A `temporary:`/`local:` session is never in the chat list, so BUG-10's fix keeps it
+    out of the diff for good. The same scan now asks the engine to expire the ones that
+    went unused past the Valve TTL; the marked rows then flow through the ordinary
+    `/attach gc` review and `confirm` path, so no data disappears without a human step.
+    """
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            filter_mod = _load_module(
+                ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_ttl"
+            )
+            filt = filter_mod.Filter(http_client=client)
+            node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+
+            stale_id = "temporary:session-a:33333333-3333-3333-3333-333333333333"
+            fresh_id = "local:session-b"
+            for chat in ("keep-1", stale_id, fresh_id):
+                await client.post(
+                    "/v1/bridge/attach/confirm",
+                    json={
+                        "session": {
+                            "source_client": "open_webui",
+                            "external_session_id": chat,
+                            "title": f"会话 {chat}",
+                            "content_text": f"正文 {chat}",
+                        },
+                        "bindings": [{"facet_type": "PROCESS", "node_id": node.node_id}],
+                    },
+                )
+            stale_uid = next(
+                s.session_uid for s in bridge.list_sessions() if s.external_session_id == stale_id
+            )
+            bridge._con.execute(
+                "UPDATE bridge_sessions SET updated_at = ? WHERE session_uid = ?",
+                ("2020-01-01T00:00:00Z", stale_uid),
+            )
+            bridge._con.commit()
+
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            async def only_listed(user):
+                return {"keep-1"}
+
+            filt._known_chat_ids = only_listed
+            assert filt.valves.unlisted_session_ttl_days == 30
+            out = await filt.inlet(
+                {"chat_id": "owui-scan-ttl", "messages": [{"role": "user", "content": "/attach gc scan"}]},
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            report = out["messages"][0]["content"]
+            assert "临时会话 TTL" in report
+            assert "本次新增标记 1 条" in report
+            # Marked, not deleted: the ledger keeps every row until a human confirms.
+            assert bridge.get_stats()["sessions"] == 3
+            assert [s.external_session_id for s in bridge.list_dangling_sessions()] == [stale_id]
+            fresh = next(s for s in bridge.list_sessions() if s.external_session_id == fresh_id)
+            assert fresh.dangling_at is None
+
+            # An /attach in that chat proves it is alive, so the next scan withdraws the
+            # mark instead of relabelling it as "the source chat was deleted".
+            await client.post(
+                "/v1/bridge/attach/confirm",
+                json={
+                    "session": {
+                        "source_client": "open_webui",
+                        "external_session_id": stale_id,
+                        "title": f"会话 {stale_id}",
+                        "content_text": "临时会话里又问了一句，内容已变",
+                        "turn_count": 3,
+                    },
+                    "bindings": [{"facet_type": "PROCESS", "node_id": node.node_id}],
+                },
+            )
+            out_renew = await filt.inlet(
+                {"chat_id": "owui-scan-ttl-renew", "messages": [{"role": "user", "content": "/attach gc scan"}]},
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            renewed_report = out_renew["messages"][0]["content"]
+            assert "已撤回标记" in renewed_report
+            assert "已标记为「源会话已删除」" not in renewed_report
+            assert bridge.list_dangling_sessions() == []
+            assert bridge.get_stats()["sessions"] == 3
+
+            # Stale again: the same row expires and is marked a second time.
+            bridge._con.execute(
+                "UPDATE bridge_sessions SET updated_at = ? WHERE session_uid = ?",
+                ("2020-01-01T00:00:00Z", stale_uid),
+            )
+            bridge._con.commit()
+            out_again = await filt.inlet(
+                {"chat_id": "owui-scan-ttl-again", "messages": [{"role": "user", "content": "/attach gc scan"}]},
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            assert "本次新增标记 1 条" in out_again["messages"][0]["content"]
+
+            # Valve 0 turns the pass off: the existing mark is left exactly as it was.
+            filt.valves.unlisted_session_ttl_days = 0
+            out_off = await filt.inlet(
+                {"chat_id": "owui-scan-ttl-off", "messages": [{"role": "user", "content": "/attach gc scan"}]},
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            assert "已在 Valve `unlisted_session_ttl_days` 中关闭" in out_off["messages"][0]["content"]
+            assert [s.external_session_id for s in bridge.list_dangling_sessions()] == [stale_id]
+
+            # The marked row is already cleanable through the unchanged confirm path.
+            out2 = await filt.inlet(
+                {
+                    "chat_id": "owui-scan-ttl-confirm",
+                    "messages": [{"role": "user", "content": f"/attach gc confirm {stale_uid}"}],
+                },
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            assert "已删除 1 条会话" in out2["messages"][0]["content"]
+            assert bridge.get_session(stale_uid) is None
+            assert {s.external_session_id for s in bridge.list_sessions()} == {"keep-1", fresh_id}
+    finally:
+        bridge.close()
+        ws.close()
+
+
+@pytest.mark.asyncio
 async def test_attach_gc_scan_spares_incognito_sessions(tmp_path: Path) -> None:
     """An incognito chat is alive but unlistable, so the scan must not condemn it.
 
