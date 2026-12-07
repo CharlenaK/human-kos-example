@@ -116,11 +116,11 @@ async def test_open_webui_filter_and_action_end_to_end(tmp_path: Path) -> None:
             async def emitter(ev):
                 events.append(ev)
 
-            # 1. /attach propose injects strictly isolated 5-facet candidates into system message
+            # 1. /attach-manual propose injects strictly isolated 5-facet candidates into system message
             body = {
                 "chat_id": "owui-e2e-1",
                 "metadata": {"title": "图谱与智能体架构"},
-                "messages": [{"role": "user", "content": "/attach 大语言模型与知识图谱"}],
+                "messages": [{"role": "user", "content": "/attach-manual 大语言模型与知识图谱"}],
             }
             out_body = await filt.inlet(body, __event_emitter__=emitter)
             assert out_body["messages"][0]["role"] == "system"
@@ -608,4 +608,216 @@ async def test_attach_gc_scan_spares_incognito_sessions(tmp_path: Path) -> None:
     finally:
         bridge.close()
         ws.close()
+
+@pytest.mark.asyncio
+async def test_auto_attach_action_zero_bubble_and_status_history(tmp_path: Path) -> None:
+    """FEAT-19: Action runs session-unrelated autonomous attach with StatusHistory + toast and zero message edits."""
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            action_mod = _load_module(
+                ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action"
+            )
+            stance_node = ws.get_taxonomy_atlas(facet="STANCE", include_l2=False).sections[0].roots[0].node_id
+            step_counter = {"n": 0}
+
+            async def fake_host_llm(messages, tools):
+                step_counter["n"] += 1
+                if step_counter["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_sub",
+                                "type": "function",
+                                "function": {
+                                    "name": "kos_search_subtree",
+                                    "arguments": json.dumps(
+                                        {"root_node_id": "ccs:ROOT", "query_text": "machine learning", "max_depth": 4}
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                sub = json.loads(messages[-1]["content"])
+                proc_node = sub["matches"][0]["node_id"]
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_commit",
+                            "type": "function",
+                            "function": {
+                                "name": "kos_commit_attach",
+                                "arguments": json.dumps(
+                                    {
+                                        "bindings": [
+                                            {"facet_type": "PROCESS", "node_id": proc_node, "confidence": 0.94},
+                                            {"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.89},
+                                        ],
+                                        "rationale": "通过子树检索定位机器学习并绑定认知姿态",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+
+            act = action_mod.Action(http_client=client, llm_caller=fake_host_llm)
+            act.valves.retrieval_mode = "bm25"
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            res = await act.action(
+                {
+                    "chat_id": "owui-action-auto-1",
+                    "metadata": {"title": "机器学习与知识图谱"},
+                    "messages": [
+                        {"role": "user", "content": "我们来讨论机器学习中的图谱推理方法。"},
+                        {"role": "assistant", "content": "好的，可以从符号推理与神经网络结合切入。"},
+                    ],
+                },
+                __event_emitter__=emitter,
+            )
+            assert res["status"] == "committed"
+            assert res["applied_count"] == 2
+            assert all(b["binding_source"] == "auto_attach" for b in res["applied_bindings"])
+            assert bridge.get_stats()["sessions"] == 1
+            assert bridge.get_stats()["mappings"] == 2
+
+            # Zero chat-bubble mutations (no message/replace events); compact StatusHistory + toast only.
+            ev_types = [e["type"] for e in events]
+            assert "message" not in ev_types
+            assert "replace" not in ev_types
+            assert "status" in ev_types
+            assert "notification" in ev_types
+            final_status = [e for e in events if e["type"] == "status"][-1]
+            assert final_status["data"]["done"] is True
+            assert "已自动挂载至 Human KOS" in final_status["data"]["description"]
+    finally:
+        bridge.close()
+        ws.close()
+
+
+@pytest.mark.asyncio
+async def test_filter_autonomous_attach_b1_collapsible_and_history_stripping(tmp_path: Path) -> None:
+    """FEAT-19: /attach runs autonomous mount -> B1 <details> outlet, and later turns strip KOS history."""
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            filter_mod = _load_module(ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_auto")
+            proc_node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+            stance_node = ws.get_taxonomy_atlas(facet="STANCE", include_l2=False).sections[0].roots[0].node_id
+
+            async def fake_host_llm(messages, tools):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_commit_filter",
+                            "type": "function",
+                            "function": {
+                                "name": "kos_commit_attach",
+                                "arguments": json.dumps(
+                                    {
+                                        "bindings": [
+                                            {"facet_type": "PROCESS", "node_id": proc_node.node_id, "confidence": 0.92},
+                                            {"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.88},
+                                        ],
+                                        "rationale": "自主识别 LLM 讨论并直接挂载",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+
+            filt = filter_mod.Filter(http_client=client, llm_caller=fake_host_llm)
+            filt.valves.retrieval_mode = "bm25"
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            chat_id = "owui-filter-auto-1"
+            body = {
+                "chat_id": chat_id,
+                "metadata": {"title": "LLM 架构讨论"},
+                "tool_ids": ["server:mcp:human-kos-engine"],
+                "tools": [{"type": "function", "function": {"name": "kos_get_meta"}}],
+                "messages": [
+                    {"role": "user", "content": "请解释大语言模型的上下文管理机制。"},
+                    {"role": "assistant", "content": "上下文管理包含窗口裁剪、摘要压缩与外部检索。"},
+                    {"role": "user", "content": "/attach"},
+                ],
+            }
+            out_inlet = await filt.inlet(body, __event_emitter__=emitter)
+            assert out_inlet["tool_ids"] == []
+            assert out_inlet["tools"] == []
+            assert out_inlet["max_tokens"] == 16
+            assert bridge.get_stats()["sessions"] == 1
+            assert bridge.get_stats()["mappings"] == 2
+            sess = bridge.list_sessions(source_client="open_webui")[0]
+            assert all(m.binding_source == "auto_attach" for m in sess.mappings)
+
+            # Outlet writes B1 collapsible <details> into both content and structured output
+            outlet_body = {
+                "chat_id": chat_id,
+                "messages": [
+                    {"id": "u3", "role": "user", "content": "/attach"},
+                    {
+                        "id": "a3",
+                        "role": "assistant",
+                        "content": "已挂载",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "msg_auto",
+                                "status": "completed",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "已挂载"}],
+                            }
+                        ],
+                    },
+                ],
+            }
+            out_outlet = await filt.outlet(outlet_body, __event_emitter__=emitter)
+            bubble = out_outlet["messages"][-1]
+            assert "<details>" in bubble["content"]
+            assert "Human KOS 已自动挂载" in bubble["content"]
+            assert "<details>" in bubble["output"][0]["content"][0]["text"]
+
+            # Subsequent normal conversation turn automatically strips ALL prior /attach* pairs
+            next_turn = {
+                "chat_id": chat_id,
+                "messages": [
+                    {"role": "user", "content": "请解释大语言模型的上下文管理机制。"},
+                    {"role": "assistant", "content": "上下文管理包含窗口裁剪、摘要压缩与外部检索。"},
+                    {"role": "user", "content": "/attach"},
+                    {"role": "assistant", "content": bubble["content"]},
+                    {"role": "user", "content": "/attach gc"},
+                    {"role": "assistant", "content": "DB III 当前没有待清理记录"},
+                    {"role": "user", "content": "那 KV Cache 复用具体怎么实现？"},
+                ],
+            }
+            out_next = await filt.inlet(next_turn, __event_emitter__=emitter)
+            remaining_contents = [m["content"] for m in out_next["messages"]]
+            assert len(remaining_contents) == 3
+            assert all("/attach" not in c and "Human KOS" not in c and "DB III" not in c for c in remaining_contents)
+            assert remaining_contents[-1] == "那 KV Cache 复用具体怎么实现？"
+    finally:
+        bridge.close()
+        ws.close()
+
 

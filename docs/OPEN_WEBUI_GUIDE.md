@@ -160,20 +160,22 @@ uv run kos-engine mcp --transport streamable-http --port 8788 ^
 
 ---
 
-## 4. 装三个插件（Filter + Action + Event）
+## 4. 装四个插件（Filter + 两个 Action + Event）
 
 ### 4.1 装在哪
 
 Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → 函数**。
 
-点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面三个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
+点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面四个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
 
-- `adapters/open_webui/functions/kos_attach_filter.py`
-- `adapters/open_webui/functions/kos_explore_action.py`
-- `adapters/open_webui/functions/kos_chat_delete_sync.py`
+- `adapters/open_webui/functions/kos_auto_attach_action.py`（**主力零气泡自主挂载 Action**）
+- `adapters/open_webui/functions/kos_attach_filter.py`（`/attach` 自主挂载、`/attach-manual` 备用、`/attach gc` 与上下文剥离 Filter）
+- `adapters/open_webui/functions/kos_explore_action.py`（沿边拓扑探索 Action）
+- `adapters/open_webui/functions/kos_chat_delete_sync.py`（删除同步 Event）
 
-保存后，列表里会出现三条：
+保存后，列表里会出现四条：
 
+- `Human KOS Auto-Attach Action`（标签 `ACTION`）
 - `Human KOS Five-Facet /attach Filter`（标签 `FILTER`）
 - `Human KOS Topological Explore Action`（标签 `ACTION`）
 - `Human KOS DB III Chat Delete Sync`（标签 `EVENT`）
@@ -183,7 +185,7 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 1. 每条函数右侧都有一个 **「已启用」** 开关，打开它；
 2. 回到 **工作空间 → 模型**，点开第 3.3 步建的 `KOS (MCP)`，往下滚动：
    - **筛选** → 选 `Human KOS Five-Facet /attach Filter`
-   - **操作** → 选 `Human KOS Topological Explore Action`
+   - **操作** → 同时选 `Human KOS Auto-Attach Action` 与 `Human KOS Topological Explore Action`
 3. 保存。
 
 > 三步缺一不可：开关决定「函数能不能跑」，模型里的「工具 / 筛选 / 操作」决定「哪个模型用它」。
@@ -201,21 +203,27 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
   - Open WebUI 在 Docker 里：`http://host.docker.internal:8787`
 - **Public Map Base** 留空即可（同机部署）；Docker 部署时填 `http://127.0.0.1:8787`，这样聊天里出现的地图链接才是你浏览器能点开的。
 
-保存后，回到聊天页，输入：
+保存后，有两种挂载方式（均复用 Open WebUI 当前模型，**无需额外 API Key**，且均不污染后续对话上下文）：
+
+1. **推荐：一键零气泡自主挂载（Action）**  
+   正常对话后，直接点击助手回复下方的 **Human KOS Auto-Attach Action** 按钮。侧车自动完成「五维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索」并直接写入 DB III（`binding_source=auto_attach`）；界面只在消息上方显示一行紧凑的折叠状态条（点击可展开完整轨迹）并弹出 Toast，**不产生任何多余气泡，也不进入后续 LLM 上下文**。
+
+2. **命令式自主挂载（Filter）与手工备用**  
+   也可以在聊天框输入：
 
 ```text
-/attach 知识图谱与认知科学
+/attach
 ```
 
-你应该先看到状态提示「正在检索 Human KOS 五维正交分面候选…」，随后模型按 `DOMAIN / ACTIVITY / PROCESS / ARTIFACT / STANCE` 五个分面列出候选。确认后输入：
+   Filter 会在后台侧车自主检索并直接落库，回复折叠为一行可展开的 `<details>` 摘要；且在后续所有正常对话回合中，`inlet` 会自动把历史 `/attach*` 问答对从模型上下文中剥离。  
+   如需手工逐项挑选锚点，输入备用命令：
 
 ```text
+/attach-manual 知识图谱与认知科学
 /attach confirm DOMAIN:oa:T11148 PROCESS:ccs:10010147.10010178.10010187
 ```
 
-这条会被写进你自己的 DB III（`personal_bridge.sqlite`）。
-
-> 这一回合由 Filter 在模型生成之前确定性执行，并且会把本回合的工具面全部剥掉：写库只发生一次，模型没有「顺手再写一条」的入口（此前正是它自己调用了写工具，用同一组锚点又写了一条 `source_client=chat` 的会话）。
+> 无论自主挂载还是手工确认，写入都由适配器注入权威 `(source_client, external_session_id)` 并经 L1 存在性与分面校验，写库只发生一次；所有挂载记录均可随时在 `/map` 工作台审计或撤销。
 
 ### 4.4 用 Action 按钮看地图
 
