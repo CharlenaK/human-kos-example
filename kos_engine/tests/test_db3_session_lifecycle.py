@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -229,3 +230,81 @@ def test_purge_dangling_never_deletes_l1(tmp_path: Path) -> None:
     """Sanity guard: the DB III filename/placement guard still rejects L1 collisions."""
     with pytest.raises(ValueError):
         PersonalBridgeDB(tmp_path / "human_kos_core.sqlite")
+
+
+def test_expire_unlisted_sessions_marks_only_stale_incognito_rows(tmp_path: Path) -> None:
+    """An incognito row is never condemned by the scan diff, so it ages out by TTL (IMPR-14)."""
+    with PersonalBridgeDB(tmp_path / "bridge.sqlite") as db:
+        stale, _, _ = db.upsert_session(_session("temporary:session-a:1111"))
+        fresh, _, _ = db.upsert_session(_session("local:session-b"))
+        listed, _, _ = db.upsert_session(_session("chat-live"))
+        other_client, _, _ = db.upsert_session(
+            _session("temporary:session-c:2222", source_client="cherry_studio")
+        )
+        # Backdate one incognito row; every other row keeps its real timestamp. The
+        # second incognito row is parked far in the future so it never expires here.
+        db._con.execute(
+            "UPDATE bridge_sessions SET updated_at = ? WHERE session_uid = ?",
+            ("2020-01-01T00:00:00Z", stale.session_uid),
+        )
+        db._con.execute(
+            "UPDATE bridge_sessions SET updated_at = ? WHERE session_uid = ?",
+            ("2030-01-01T00:00:00Z", fresh.session_uid),
+        )
+        db._con.commit()
+
+        pinned = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        result = db.expire_unlisted_sessions("open_webui", ttl_days=30, now=pinned)
+        assert result["enabled"] is True
+        # Both open_webui incognito rows are candidates; only the stale one expired.
+        assert result["unlisted"] == 2
+        assert result["expired"] == [stale.session_uid]
+        assert result["marked"] == 1
+        assert [s.session_uid for s in db.list_dangling_sessions()] == [stale.session_uid]
+        # Expiry only marks: nothing left the ledger, and no other client was touched.
+        assert {s.session_uid for s in db.list_sessions()} == {
+            stale.session_uid,
+            fresh.session_uid,
+            listed.session_uid,
+            other_client.session_uid,
+        }
+        assert db.get_session(other_client.session_uid).dangling_at is None
+
+        # A later pass neither re-marks nor re-stamps the same row.
+        again = db.expire_unlisted_sessions("open_webui", ttl_days=30, now=pinned)
+        assert again["unlisted"] == 1
+        assert again["marked"] == 0
+        assert again["expired"] == []
+        assert again["cleared"] == 0
+
+        # A chat used again after being marked is alive, so the mark is withdrawn.
+        db._con.execute(
+            "UPDATE bridge_sessions SET updated_at = ? WHERE session_uid = ?",
+            ("2027-01-01T00:00:00Z", stale.session_uid),
+        )
+        db._con.commit()
+        later = datetime(2027, 6, 1, tzinfo=timezone.utc)
+        renew = db.expire_unlisted_sessions("open_webui", ttl_days=30, now=later)
+        assert renew["cleared"] == 1
+        assert renew["renewed"] == [stale.session_uid]
+        assert renew["marked"] == 0
+        assert db.list_dangling_sessions() == []
+
+        # ttl_days = 0 disables the whole pass and leaves the ledger untouched.
+        disabled = db.expire_unlisted_sessions("open_webui", ttl_days=0)
+        assert disabled["enabled"] is False
+        assert disabled["marked"] == 0
+        assert db.list_dangling_sessions() == []
+
+        # Age is measured from the touch, so it expires again once it goes stale again.
+        later_still = datetime(2028, 6, 1, tzinfo=timezone.utc)
+        re_expired = db.expire_unlisted_sessions("open_webui", ttl_days=30, now=later_still)
+        assert re_expired["marked"] == 1
+        assert [s.session_uid for s in db.list_dangling_sessions()] == [stale.session_uid]
+
+        # The ordinary review path still owns the delete.
+        purged = db.purge_dangling("open_webui")
+        assert purged["purged"] == 1
+        assert db.get_session(stale.session_uid) is None
+        assert db.get_session(fresh.session_uid) is not None
+

@@ -102,6 +102,20 @@ class BridgePurgeRequest(BaseModel):
     reclaim_activation: bool = False
 
 
+class BridgeExpireUnlistedRequest(BaseModel):
+    source_client: str = Field(..., description="Client identifier, e.g. 'open_webui'")
+    ttl_days: float = Field(
+        30.0,
+        ge=0.0,
+        le=3650.0,
+        description="Age at which an unlistable session is marked for review; 0 disables the pass",
+    )
+    external_id_prefixes: List[str] = Field(
+        default_factory=list,
+        description="Client-side id prefixes that the host can never list; empty = temporary:/local:",
+    )
+
+
 class BridgeReconcileRequest(BaseModel):
     source_client: str
     known_external_ids: List[str] = Field(default_factory=list)
@@ -387,6 +401,14 @@ def create_app(
     @app.post("/v1/bridge/sessions/mark-dangling")
     def api_bridge_mark_dangling(req: BridgeSessionRefsRequest) -> Dict[str, Any]:
         return bridge_db.mark_dangling_by_external(req.source_client, req.external_session_ids)
+
+    @app.post("/v1/bridge/sessions/expire-unlisted")
+    def api_bridge_expire_unlisted(req: BridgeExpireUnlistedRequest) -> Dict[str, Any]:
+        return bridge_db.expire_unlisted_sessions(
+            req.source_client,
+            ttl_days=req.ttl_days,
+            prefixes=req.external_id_prefixes or None,
+        )
 
     @app.post("/v1/bridge/sessions/reconcile")
     def api_bridge_reconcile(req: BridgeReconcileRequest) -> Dict[str, Any]:

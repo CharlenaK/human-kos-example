@@ -12,9 +12,9 @@ import math
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from kos_engine.bridge.models import (
     FacetBinding,
@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS bridge_import_receipts (
     imported_at            TEXT NOT NULL
 );
 """
+
+# Open WebUI never lists an incognito chat, so a DB III row written by `/attach` inside
+# one can never be condemned by the `/attach gc scan` diff (BUG-10) and would stay in the
+# ledger forever. Those ids age out by TTL instead (IMPR-14): v0.13.5 uses `temporary:`,
+# earlier versions used `local:`.
+UNLISTED_SESSION_ID_PREFIXES: Tuple[str, ...] = ("temporary:", "local:")
 
 
 def _utcnow_iso() -> str:
@@ -583,6 +589,104 @@ class PersonalBridgeDB:
             "orphans": orphan_uids,
             "newly_marked": newly_marked,
         }
+
+    def expire_unlisted_sessions(
+        self,
+        source_client: str,
+        *,
+        ttl_days: float,
+        prefixes: Optional[Sequence[str]] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Age out the sessions the scan has to spare, and never delete on the way.
+
+        An incognito chat is alive but unlistable, so the `/attach gc scan` diff keeps
+        its rows on the live side forever (BUG-10) and nothing would ever reclaim them.
+        This pass gives those rows a TTL: once expired they are *marked* — never
+        deleted — so the ordinary `/attach gc` review and its `confirm` step own the
+        actual removal, exactly as on the `chat.deleted` path.
+
+        A mark is withdrawn when the row was touched after it was set: an `/attach` in
+        that chat is proof the conversation is reachable again, which is the same
+        meaning `clear_dangling()` has everywhere else. Without that rule a mark could
+        never be rejected, because this pass is the only thing that writes it.
+
+        Only `source_client`'s rows are considered, only unlistable prefixes are
+        matched, and already-marked rows are not re-stamped. `ttl_days <= 0` disables
+        the pass and reports `enabled: false`.
+        """
+        ttl = float(ttl_days)
+        prefix_list = tuple(prefix for prefix in (prefixes or UNLISTED_SESSION_ID_PREFIXES) if prefix)
+        summary: Dict[str, Any] = {
+            "source_client": source_client,
+            "ttl_days": ttl,
+            "prefixes": list(prefix_list),
+            "enabled": ttl > 0 and bool(prefix_list),
+            "unlisted": 0,
+            "expired": [],
+            "marked": 0,
+            "renewed": [],
+            "cleared": 0,
+            "sessions": [],
+        }
+        if not summary["enabled"]:
+            return summary
+
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=ttl)
+        clause = " OR ".join("substr(external_session_id, 1, ?) = ?" for _ in prefix_list)
+        params: List[Any] = [source_client]
+        for prefix in prefix_list:
+            params.extend([len(prefix), prefix])
+
+        with self._lock:
+            rows = self._con.execute(
+                f"""
+                SELECT session_uid, external_session_id, updated_at, dangling_at
+                FROM bridge_sessions
+                WHERE source_client = ? AND ({clause})
+                ORDER BY updated_at ASC
+                """,
+                tuple(params),
+            ).fetchall()
+            live = [row for row in rows if not row["dangling_at"]]
+            expired = [row for row in live if _parse_iso(str(row["updated_at"])) < cutoff]
+            renewed = [
+                row
+                for row in rows
+                if row["dangling_at"]
+                # Timestamps are second-precision, so an `/attach` in the same second as
+                # the mark still counts as having happened after it.
+                and _parse_iso(str(row["updated_at"])) >= _parse_iso(str(row["dangling_at"]))
+            ]
+            stamp = _utcnow_iso()
+            for row in expired:
+                self._con.execute(
+                    "UPDATE bridge_sessions SET dangling_at = ? WHERE session_uid = ? AND dangling_at IS NULL",
+                    (stamp, str(row["session_uid"])),
+                )
+            for row in renewed:
+                self._con.execute(
+                    "UPDATE bridge_sessions SET dangling_at = NULL WHERE session_uid = ?",
+                    (str(row["session_uid"]),),
+                )
+            self._con.commit()
+
+        summary.update(
+            unlisted=len(live),
+            expired=[str(row["session_uid"]) for row in expired],
+            marked=len(expired),
+            renewed=[str(row["session_uid"]) for row in renewed],
+            cleared=len(renewed),
+            sessions=[
+                {
+                    "session_uid": str(row["session_uid"]),
+                    "external_session_id": str(row["external_session_id"]),
+                    "updated_at": str(row["updated_at"]),
+                }
+                for row in expired
+            ],
+        )
+        return summary
 
     def purge_dangling(
         self, source_client: Optional[str] = None, *, reclaim_activation: bool = False
