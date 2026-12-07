@@ -9,7 +9,8 @@
 
 | 文件 | 角色 | 对接 Open WebUI `v0.13.5` 原生扩展位 |
 | :--- | :--- | :--- |
-| [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 五维候选召回、DB III 确认写回、`/attach gc` 待清理对账 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
+| [`functions/kos_auto_attach_action.py`](<functions/kos_auto_attach_action.py>) | **主力零气泡入口**：一键侧车自主五维检索（混合检索 + 层级树下钻）并直接挂载 DB III，以紧凑 `StatusHistory` 状态条呈现，不污染上下文 | 管理员面板 → 函数（Action 按钮） |
+| [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 自主挂载（B1 折叠气泡 + 后续回合自动剥离历史）、`/attach-manual` + `/attach confirm` 手工备用、`/attach gc` 待清理对账 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
 | [`functions/kos_explore_action.py`](<functions/kos_explore_action.py>) | 一键沿边 2-hop 拓扑探索与 2D 地图跳转 | 管理员面板 → 函数（Action 按钮） |
 | [`functions/kos_chat_delete_sync.py`](<functions/kos_chat_delete_sync.py>) | 订阅 `chat.deleted` / `chat.deleted_all`，把客户端删除同步进 DB III | 管理员面板 → 函数（**Event**：粘贴即注册，启用后全局生效，无需挂模型） |
 | [`mcp/mcp_server_config.json`](<mcp/mcp_server_config.json>) | MCP Tools + MCP Apps（`ui://kos-engine/map`）字段对照表 | 管理员面板 → 设置 → 扩展功能 → 外部工具服务器 |
@@ -35,9 +36,9 @@
 
 3. **在 Open WebUI 加连接**：管理员面板 → 设置 → 扩展功能 → 外部工具服务器 → 添加连接 → 类型选 **MCP 流式 HTTP**，认证方式选 **无身份验证**。URL 用 `http://127.0.0.1:8788/mcp`（Docker 部署用 `http://host.docker.internal:8788/mcp`）。
 
-4. **导入三个 Function**：管理员面板 → 函数 → 创建 → 粘贴（或「从链接导入」）三个 `.py` 文件，并打开「已启用」。其中 `kos_chat_delete_sync.py` 是 **Event** 型：粘贴后自动识别，启用即对所有用户生效，不需要挂到模型上。
+4. **导入四个 Function**：管理员面板 → 函数 → 创建 → 粘贴（或「从链接导入」）四个 `.py` 文件（`kos_auto_attach_action.py`、`kos_attach_filter.py`、`kos_explore_action.py`、`kos_chat_delete_sync.py`），并打开「已启用」。其中 `kos_chat_delete_sync.py` 是 **Event** 型：粘贴后自动识别，启用即对所有用户生效，不需要挂到模型上。
 
-5. **把它们挂到模型上**：工作空间 → 模型 → 创建 → 基础模型选你常用的那个，然后在同一个页面里选上 **工具** = `Human KOS Engine`、**筛选** = `/attach Filter`、**操作** = `Topological Explore Action`，保存。之后选这个模型聊天即可。
+5. **把它们挂到模型上**：工作空间 → 模型 → 创建 → 基础模型选你常用的那个，然后在同一个页面里选上 **工具** = `Human KOS Engine`、**筛选** = `/attach Filter`、**操作** = `Auto-Attach Action` + `Topological Explore Action`，保存。之后选这个模型聊天即可。
 
 6. **改 Valve**：点函数右侧 **配置项**（字段要先点「默认」变「自定义」才可编辑），把 `kos_api_url` 改成 Open WebUI 能访问到的地址（Docker 部署用 `http://host.docker.internal:8787`），并把 `public_map_base` 设为 `http://127.0.0.1:8787`（浏览器侧地址）。
 
@@ -45,12 +46,13 @@
 
 ## 日常使用示例
 
-- 对话内输入 `/attach 知识图谱与认知科学` → Filter 调用 `kos-engine` 返回严格隔离的五维候选列表；
-- 勾选确认后输入 `/attach confirm DOMAIN:oa:T10001 PROCESS:ccs:10010147` → 经 L1 校验后写入独立可写 DB III（`personal_bridge.sqlite`）；该回合会剥掉工具面，写库只发生一次；
+- **推荐（零气泡、不污染上下文）**：点击任意模型回复下方的 **Human KOS Auto-Attach Action** 按钮 → 侧车复用 Open WebUI 当前模型与 `kos-engine`（5 维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索）自主判别并直接挂载 DB III（`binding_source=auto_attach`），仅在消息上方显示紧凑单行 `StatusHistory` 状态条（可点开看检索轨迹）与 Toast 提示，**零新增对话气泡、不进入后续 LLM 上下文**；
+- **命令式自主挂载**：对话内直接输入 `/attach`（或 `/attach 聚焦主题`）→ Filter 在 `inlet` 侧车完成自主检索与挂载，`outlet` 输出紧凑的 B1 折叠块（`<details>`）；后续所有正常对话回合 `inlet` 自动从 `messages[]` 剥离历史 `/attach*` 问答对，保证主会话上下文零污染；
+- **手工精细覆写（备用）**：输入 `/attach-manual 知识图谱与认知科学` 查看隔离五维候选，再输入 `/attach confirm DOMAIN:oa:T10001 PROCESS:ccs:10010147` 写入 DB III（`binding_source=user_attach`）；
 - 点消息工具栏的 **Human KOS Topological Explore Action** → 沿边 2-hop 展开，并在消息里追加「沿边拓扑探索摘要」；
 - 让模型调用 MCP 工具 `kos_open_map` → 在 Open WebUI 并行 Tab / MCP App 沙箱 iframe 中渲染交互式 2D 知识世界地图（面板会先完成 MCP Apps 握手，宿主不再显示「App did not initialize」；点击节点可回调 `openwebui.sendMessage()` 发起新探索）。
 
-> MCP 工具面里**没有**任何 DB III 写工具：模型只能提议与检索，落库一律走 `/attach confirm`（Filter）或 `POST /v1/bridge/attach/confirm` 这两条人工确认路径。
+> MCP 工具面（13 个只读工具，含新增的 `kos_get_taxonomy_atlas` / `kos_list_children` / `kos_search_subtree`）里**仍不暴露**任意会话写工具 `kos_attach_session`：自主挂载统一经由适配器注入权威 `(source_client, external_session_id)` 并经 L1 校验后写入 DB III，既实现零摩擦自动挂载，又彻底防止 `BUG-09` 的双写问题；所有挂载记录均可在 `/map` 工作台审计与撤销。
 
 ## 删除会话与 DB III 的一致性
 

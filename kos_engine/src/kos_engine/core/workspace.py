@@ -27,6 +27,11 @@ from kos_engine.core.models import (
     NeighborEdge,
     ProvenanceInfo,
     RetrievalMode,
+    TaxonomyAtlasResponse,
+    TaxonomyChildMode,
+    TaxonomyChildrenResponse,
+    TaxonomySortBy,
+    TaxonomySubtreeResponse,
     TraversalDirection,
     TraversalSubgraph,
     ViewportResponse,
@@ -557,3 +562,79 @@ class KosWorkspace:
         from kos_engine.core.spatial import get_map_partitions
 
         return get_map_partitions(self, facet=facet)
+
+    def get_taxonomy_atlas(
+        self,
+        *,
+        facet: Optional[FacetType] = None,
+        ext_packs: Optional[Sequence[str]] = None,
+        max_l1_per_root: int = 12,
+        max_l2_per_l1: int = 6,
+        include_l2: bool = True,
+    ) -> TaxonomyAtlasResponse:
+        from kos_engine.core.taxonomy import get_taxonomy_atlas
+
+        return get_taxonomy_atlas(
+            self,
+            facet=facet,
+            ext_packs=ext_packs,
+            max_l1_per_root=max_l1_per_root,
+            max_l2_per_l1=max_l2_per_l1,
+            include_l2=include_l2,
+        )
+
+    def list_children(
+        self,
+        node_id: str,
+        *,
+        mode: TaxonomyChildMode = "auto",
+        sort_by: TaxonomySortBy = "info_content",
+        label_min: Optional[str] = None,
+        label_max: Optional[str] = None,
+        facet: Optional[FacetType] = None,
+        offset: int = 0,
+        limit: int = 50,
+        ext_packs: Optional[Sequence[str]] = None,
+    ) -> TaxonomyChildrenResponse:
+        from kos_engine.core.taxonomy import list_children
+
+        return list_children(
+            self,
+            node_id,
+            mode=mode,
+            sort_by=sort_by,
+            label_min=label_min,
+            label_max=label_max,
+            facet=facet,
+            offset=offset,
+            limit=limit,
+            ext_packs=ext_packs,
+        )
+
+    def search_subtree(
+        self,
+        root_node_id: str,
+        *,
+        query_text: Optional[str] = None,
+        mode: TaxonomyChildMode = "auto",
+        max_depth: int = 3,
+        leaves_only: bool = False,
+        min_ic: float = 0.0,
+        limit: int = 30,
+        max_visited: int = 1500,
+        ext_packs: Optional[Sequence[str]] = None,
+    ) -> TaxonomySubtreeResponse:
+        from kos_engine.core.taxonomy import search_subtree
+
+        return search_subtree(
+            self,
+            root_node_id,
+            query_text=query_text,
+            mode=mode,
+            max_depth=max_depth,
+            leaves_only=leaves_only,
+            min_ic=min_ic,
+            limit=limit,
+            max_visited=max_visited,
+            ext_packs=ext_packs,
+        )

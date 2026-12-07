@@ -1,24 +1,27 @@
 """
 title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
-version: 0.1.0
+version: 0.2.0
 license: MIT
-description: Zero-fork Open WebUI v0.13.5 Filter Function that intercepts /attach commands, queries standalone kos-engine for strictly isolated 5-facet candidates, and writes confirmed anchors to DB III (personal_bridge.sqlite).
+description: Zero-fork Open WebUI v0.13.5 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, deterministic /attach gc, B1 collapsible bubbles, and automatic KOS command history stripping from normal LLM turns.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections import OrderedDict
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import httpx
 from pydantic import BaseModel, Field
 
 _ATTACH_CONFIRM_RE = re.compile(r"^/attach\s+confirm\s+(.+)$", re.IGNORECASE | re.DOTALL)
 _ATTACH_GC_RE = re.compile(r"^/attach\s+gc(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
-_ATTACH_PROPOSE_RE = re.compile(r"^/attach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_ATTACH_MANUAL_RE = re.compile(r"^/attach(?:-manual|\s+manual)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_ATTACH_AUTO_RE = re.compile(r"^/attach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_KOS_CMD_PREFIX_RE = re.compile(r"^/attach(?:-manual)?(?:\s|$)", re.IGNORECASE)
 _FACET_ORDER = ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE")
 
 # Open WebUI keeps incognito chats out of the chat list: v0.13.5 uses `temporary:` and
@@ -27,81 +30,90 @@ _FACET_ORDER = ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE")
 # diff must not read it as "the source chat was deleted" (BUG-10).
 _UNLISTED_CHAT_ID_PREFIXES = ("temporary:", "local:")
 
-# Appended to every system message on the deterministic /attach gc paths. A Filter's
-# inlet runs BEFORE the model, so any tool result the model can fetch already reflects
-# the finished operation; without this note models read "stats unchanged" as "nothing
-# happened" and contradict the visible plugin output (observed in live testing).
 _GC_AUTHORITY_NOTE = (
     "该动作已由插件在本次模型调用之前执行完毕（Filter 的 inlet 先于模型运行）。"
     "你现在能查到的任何统计或清单都已经是执行后的状态，因此不要调用工具去“核对”，"
     "不要否认、质疑或改写该结果；请只用一句话向用户确认，不要复述数字。"
 )
 
+# Deterministic outlet payload keyed by chat_id (used by autonomous /attach, /attach confirm,
+# and /attach gc). inlet runs before the model and outlet after it; this lets outlet render
+# a deterministic B1 collapsible summary regardless of what the stripped downstream turn echoes.
+_DETERMINISTIC_PENDING: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
+_DETERMINISTIC_PENDING_TTL_SECONDS = 15 * 60
+_DETERMINISTIC_PENDING_MAX = 64
 
-# The plugin output of the current `/attach gc` turn, keyed by chat id. `inlet` runs
-# before the model and `outlet` after it; this is how the outlet knows what the plugin
-# already told the user, so it can make the assistant bubble deterministic.
-_GC_PENDING: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
-_GC_PENDING_TTL_SECONDS = 15 * 60
-_GC_PENDING_MAX = 32
-
-# Appended to the deterministic assistant bubble on `/attach gc` turns.
 _GC_OVERRIDE_SUFFIX = (
     "（本回合的命令由 Human KOS 插件在生成之前确定性执行，模型未参与判定，"
     "以上插件输出即为本次操作的唯一结论。）"
 )
 
 
-def _remember_gc_text(chat_id: str, text: str) -> None:
+def _remember_deterministic_text(chat_id: str, text: str) -> None:
+    if not chat_id:
+        return
     now = time.time()
-    _GC_PENDING[chat_id] = (now, text)
-    while len(_GC_PENDING) > _GC_PENDING_MAX:
-        _GC_PENDING.popitem(last=False)
+    _DETERMINISTIC_PENDING[chat_id] = (now, text)
+    while len(_DETERMINISTIC_PENDING) > _DETERMINISTIC_PENDING_MAX:
+        _DETERMINISTIC_PENDING.popitem(last=False)
 
 
-def _take_gc_text(chat_id: str) -> Optional[str]:
-    item = _GC_PENDING.pop(chat_id, None)
+def _take_deterministic_text(chat_id: str) -> Optional[str]:
+    item = _DETERMINISTIC_PENDING.pop(chat_id, None)
     if not item:
         return None
     recorded_at, text = item
-    if time.time() - recorded_at > _GC_PENDING_TTL_SECONDS:
+    if time.time() - recorded_at > _DETERMINISTIC_PENDING_TTL_SECONDS:
         return None
     return text
 
 
 def _strip_model_tools(body: Dict[str, Any]) -> None:
-    """Remove every tool surface from one request so the model cannot self-verify.
-
-    `/attach gc` runs entirely inside `inlet`, before the model. Live testing showed
-    the model then calling `kos_get_meta`, reading the *post-operation* stats and
-    announcing "nothing was deleted" — contradicting the plugin. A system-message
-    hint did not stop it. A deterministic command needs no tools, so the turn runs
-    tool-free.
-
-    `/attach confirm` gets the same treatment for the same reason: the write already
-    happened in `inlet`. Left with tools, the model called the DB III write tool with
-    the same anchors and persisted a second session behind the user's back. The engine
-    no longer exposes that tool, and this strip keeps the confirm turn from growing a
-    model-driven write path in any future client build.
-    """
+    """Remove every tool surface from one request so the model cannot self-verify or double-write."""
     for key in ("tool_ids", "tools", "tool_servers"):
         if key in body:
             body[key] = [] if isinstance(body[key], list) else None
 
 
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ).strip()
+    return ""
+
+
 def _extract_last_user_text(messages: List[Dict[str, Any]]) -> str:
     for msg in reversed(messages):
         if msg.get("role") == "user":
-            content = msg.get("content", "")
-            if isinstance(content, str):
-                return content.strip()
-            if isinstance(content, list):
-                return "\n".join(
-                    str(part.get("text", ""))
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ).strip()
+            return _content_to_text(msg.get("content", ""))
     return ""
+
+
+def strip_kos_command_turns(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Remove historical /attach* user commands and their immediately following assistant replies.
+
+    Applied on normal chat turns (so KOS commands remain session-unrelated and never pollute
+    subsequent LLM context) and when building excerpts for /attach itself.
+    """
+    cleaned: List[Dict[str, Any]] = []
+    skip_next_assistant = False
+    for msg in messages:
+        role = str(msg.get("role") or "")
+        text = _content_to_text(msg.get("content", ""))
+        if role == "user" and _KOS_CMD_PREFIX_RE.match(text):
+            skip_next_assistant = True
+            continue
+        if skip_next_assistant and role == "assistant":
+            skip_next_assistant = False
+            continue
+        skip_next_assistant = False
+        cleaned.append(msg)
+    return cleaned
 
 
 def _parse_confirm_bindings(spec: str) -> List[Dict[str, Any]]:
@@ -130,7 +142,7 @@ def _format_proposal_context(proposal: Dict[str, Any], map_url: str) -> str:
     by_facet = proposal.get("candidates_by_facet", {})
     boundary = proposal.get("license_boundary", {})
     lines = [
-        "[Human KOS /attach 五维正交分面隔离候选（来自独立只读 L1 + kos-engine）]",
+        "[Human KOS /attach-manual 五维正交分面隔离候选（来自独立只读 L1 + kos-engine）]",
         "规则：以下五个分面物理隔离，不应跨分面混排；请向用户分面呈现候选，由用户确认后使用 `/attach confirm FACET:node_id ...` 写回 DB III。",
         f"2D 知识世界地图：{map_url}",
         "",
@@ -149,6 +161,151 @@ def _format_proposal_context(proposal: Dict[str, Any], map_url: str) -> str:
     if boundary.get("share_alike_triggered"):
         lines.append(f"\n> ShareAlike 合规提示：{boundary.get('summary', '')}")
     return "\n".join(lines)
+
+
+def _format_collapsible_auto_attach(
+    result: Dict[str, Any],
+    map_url: str,
+    traces: List[str],
+    rationale: Optional[str],
+) -> str:
+    """Format a compact B1 collapsible summary (<details>) reminiscent of DSH /compact."""
+    applied = result.get("applied_bindings") or []
+    facets_hit = len({b.get("facet_type") for b in applied})
+    uid = result.get("session", {}).get("session_uid", "")
+    short_tags = " · ".join(
+        f"{b['facet_type']}:{b.get('canonical_label') or b['node_id']}" for b in applied[:4]
+    )
+    if len(applied) > 4:
+        short_tags += f" 等 {len(applied)} 项"
+    summary_line = f"Human KOS 已自动挂载（{facets_hit} 维 · {len(applied)} 锚点）：{short_tags}"
+    detail_lines: List[str] = [
+        f"- 会话记录：`{uid}`（`binding_source=auto_attach`，不进入后续对话上下文）",
+        f"- 2D 知识世界地图：<{map_url}>（可在地图工作台查看或撤销）",
+    ]
+    if rationale:
+        detail_lines.append(f"- 挂载理由：{rationale}")
+    detail_lines.append("")
+    for b in applied:
+        lbl = b.get("canonical_label") or b.get("node_id")
+        detail_lines.append(
+            f"- **[{b['facet_type']}]** `{b['node_id']}` **{lbl}** — {b.get('breadcrumb_path', '')}"
+        )
+    if traces:
+        detail_lines.append("")
+        detail_lines.append("**检索与决策轨迹**")
+        for t in traces:
+            detail_lines.append(f"- {t}")
+    boundary = result.get("license_boundary") or {}
+    if boundary.get("share_alike_triggered"):
+        detail_lines.append(f"\n> ShareAlike 合规提示：{boundary.get('summary', '')}")
+    detail_lines.append("")
+    detail_lines.append("_如需人工精细调整，可随时使用 `/attach-manual` + `/attach confirm ...`。_")
+    return f"<details>\n<summary>{summary_line}</summary>\n\n" + "\n".join(detail_lines) + "\n</details>"
+
+
+def _extract_assistant_message_from_owui_response(resp: Any) -> Dict[str, Any]:
+    data = resp
+    if not isinstance(data, dict) and hasattr(resp, "body"):
+        raw_body = resp.body
+        if isinstance(raw_body, (bytes, bytearray)):
+            data = json.loads(raw_body.decode("utf-8"))
+        elif isinstance(raw_body, str):
+            data = json.loads(raw_body)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"宿主 LLM 返回了无法识别的响应类型：{type(resp).__name__}")
+    if "error" in data and data["error"]:
+        raise RuntimeError(f"宿主 LLM 返回错误：{data['error']}")
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("宿主 LLM 返回了空的 choices")
+    msg = choices[0].get("message") or {}
+    return {
+        "role": str(msg.get("role") or "assistant"),
+        "content": msg.get("content") or "",
+        **({"tool_calls": msg["tool_calls"]} if msg.get("tool_calls") else {}),
+    }
+
+
+def _resolve_target_model_id(
+    preferred_valve: str,
+    body: Dict[str, Any],
+    model: Optional[Dict[str, Any]],
+) -> str:
+    if preferred_valve.strip():
+        return preferred_valve.strip()
+    if isinstance(model, dict):
+        info = model.get("info") or {}
+        base_id = info.get("base_model_id")
+        if isinstance(base_id, str) and base_id.strip():
+            return base_id.strip()
+        mid = model.get("id")
+        if isinstance(mid, str) and mid.strip():
+            return mid.strip()
+    return str(body.get("model") or "").strip()
+
+
+async def _call_open_webui_host_llm(
+    request: Any,
+    user: Optional[Dict[str, Any]],
+    model_id: str,
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if request is None:
+        raise RuntimeError("当前环境缺少 Open WebUI __request__ 上下文，无法调用宿主模型。")
+    from open_webui.models.users import UserModel, Users  # type: ignore[import-not-found]
+    from open_webui.utils.chat import generate_chat_completion  # type: ignore[import-not-found]
+
+    user_obj = None
+    if isinstance(user, dict) and user.get("id"):
+        user_obj = await Users.get_user_by_id(user["id"])
+    if user_obj is None and isinstance(user, dict):
+        user_obj = UserModel(**user)
+    if user_obj is None:
+        raise RuntimeError("无法解析 Open WebUI 用户对象，无法调用宿主模型。")
+
+    form_data = {
+        "model": model_id,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "temperature": 0.1,
+        "stream": False,
+        "metadata": {"task": "kos_auto_attach"},
+    }
+
+    state = getattr(request, "state", None)
+    had_bf = hasattr(state, "bypass_filter") if state is not None else False
+    old_bf = getattr(state, "bypass_filter", None) if had_bf else None
+    had_bsp = hasattr(state, "bypass_system_prompt") if state is not None else False
+    old_bsp = getattr(state, "bypass_system_prompt", None) if had_bsp else None
+    had_meta = hasattr(state, "metadata") if state is not None else False
+    old_meta = getattr(state, "metadata", None) if had_meta else None
+    try:
+        resp = await generate_chat_completion(
+            request=request,
+            form_data=form_data,
+            user=user_obj,
+            bypass_filter=True,
+            bypass_system_prompt=True,
+        )
+    finally:
+        if state is not None:
+            if had_bf:
+                state.bypass_filter = old_bf
+            elif hasattr(state, "bypass_filter"):
+                delattr(state, "bypass_filter")
+            if had_bsp:
+                state.bypass_system_prompt = old_bsp
+            elif hasattr(state, "bypass_system_prompt"):
+                delattr(state, "bypass_system_prompt")
+            if had_meta:
+                state.metadata = old_meta
+            elif hasattr(state, "metadata"):
+                delattr(state, "metadata")
+
+    return _extract_assistant_message_from_owui_response(resp)
 
 
 class Filter:
@@ -172,15 +329,51 @@ class Filter:
             description="Retrieval mode: hybrid | bm25 | vector",
         )
         top_k_per_facet: int = Field(
-            default=5,
+            default=6,
             ge=1,
             le=20,
             description="Maximum isolated candidates returned per facet",
         )
+        max_auto_steps: int = Field(
+            default=4,
+            ge=1,
+            le=8,
+            description="Maximum sidecar LLM steps for autonomous /attach",
+        )
+        use_host_model: bool = Field(
+            default=True,
+            description=(
+                "Reuse Open WebUI's configured model for sidecar autonomous /attach (zero extra API key). "
+                "Set False to call kos-engine /v1/bridge/attach/auto directly."
+            ),
+        )
+        sidecar_model_id: str = Field(
+            default="",
+            description="Optional override model id for sidecar autonomous /attach; empty = current base model",
+        )
+        llm_base_url: str = Field(
+            default="",
+            description="Optional OpenAI-compatible/Ollama URL when use_host_model=False",
+        )
+        llm_api_key: str = Field(
+            default="",
+            description="Optional API key when use_host_model=False",
+        )
+        llm_model: str = Field(
+            default="",
+            description="Optional model name when use_host_model=False",
+        )
+        strip_kos_history: bool = Field(
+            default=True,
+            description=(
+                "Strip prior /attach* command turns and their replies from body['messages'] on normal turns "
+                "so KOS operations stay session-unrelated and never pollute main LLM context."
+            ),
+        )
         timeout_seconds: float = Field(
-            default=10.0,
+            default=30.0,
             ge=1.0,
-            le=60.0,
+            le=180.0,
             description="HTTP request timeout to kos-engine",
         )
         auto_premount: bool = Field(
@@ -192,8 +385,8 @@ class Filter:
             ge=0,
             le=3650,
             description=(
-                "Days a temporary:/local: chat may stay in DB III before `/attach gc scan` marks it "
-                "for review. The pass only marks; `/attach gc confirm` still owns the delete. "
+                "Days a temporary:/local: chat may stay in DB III before /attach gc scan marks it "
+                "for review. The pass only marks; /attach gc confirm still owns the delete. "
                 "0 disables the TTL pass"
             ),
         )
@@ -201,9 +394,14 @@ class Filter:
     class UserValves(BaseModel):
         enabled: bool = Field(default=True, description="Enable /attach filter for this user")
 
-    def __init__(self, http_client: Optional[httpx.AsyncClient] = None) -> None:
+    def __init__(
+        self,
+        http_client: Optional[httpx.AsyncClient] = None,
+        llm_caller: Optional[Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], Awaitable[Dict[str, Any]]]] = None,
+    ) -> None:
         self.valves = self.Valves()
         self._injected_client = http_client
+        self._injected_llm_caller = llm_caller
 
     async def _emit_status(
         self,
@@ -219,12 +417,6 @@ class Filter:
         emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
         content: str,
     ) -> None:
-        """Append content the operator must see regardless of what the model chooses to say.
-
-        A system message alone is invisible in the chat transcript, so a model that
-        ignores it would hide a pending-deletion list. Same pattern as the Explore
-        Action card (D-10).
-        """
         if emitter is not None:
             await emitter({"type": "message", "data": {"content": "\n\n" + content}})
 
@@ -253,6 +445,193 @@ class Filter:
     async def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return await self._request_json("POST", path, json=payload)
 
+    def _build_session_and_query(
+        self,
+        body: Dict[str, Any],
+        messages: List[Dict[str, Any]],
+        focus_hint: str = "",
+    ) -> Tuple[Dict[str, Any], str]:
+        cleaned = strip_kos_command_turns(messages)
+        chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
+        title = str(body.get("metadata", {}).get("title") or "").strip()
+        if not title or _KOS_CMD_PREFIX_RE.match(title):
+            title = next(
+                (
+                    _content_to_text(m.get("content", ""))[:60]
+                    for m in cleaned
+                    if m.get("role") == "user" and _content_to_text(m.get("content", ""))
+                ),
+                (focus_hint[:60] if focus_hint else "未命名挂载会话"),
+            )
+        transcript = "\n".join(
+            f"[{m.get('role', 'user')}] {_content_to_text(m.get('content', ''))}"
+            for m in cleaned
+            if m.get("role") in ("user", "assistant") and _content_to_text(m.get("content", ""))
+        )
+        recent = [
+            f"[{m.get('role', 'user')}] {_content_to_text(m.get('content', ''))[:700]}"
+            for m in cleaned[-8:]
+            if m.get("role") in ("user", "assistant") and _content_to_text(m.get("content", ""))
+        ]
+        parts: List[str] = []
+        if focus_hint.strip():
+            parts.append(f"用户挂载聚焦提示：{focus_hint.strip()}")
+        if recent:
+            parts.append("\n".join(recent))
+        query_text = "\n\n".join(parts).strip()
+        session_payload = {
+            "source_client": "open_webui",
+            "external_session_id": chat_id,
+            "title": title,
+            "content_text": transcript or query_text,
+            "turn_count": len(cleaned) or 1,
+        }
+        return session_payload, query_text
+
+    async def _handle_auto_attach(
+        self,
+        focus_hint: str,
+        body: Dict[str, Any],
+        messages: List[Dict[str, Any]],
+        user: Optional[Dict[str, Any]],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        request: Any,
+        model: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
+        session_payload, query_text = self._build_session_and_query(body, messages, focus_hint=focus_hint)
+        if not query_text:
+            note = "当前会话没有可供挂载的内容，请在对话后输入 `/attach` 或附带主题词如 `/attach 知识图谱`。"
+            _remember_deterministic_text(chat_id, note)
+            _strip_model_tools(body)
+            body["messages"] = [{"role": "system", "content": note}, {"role": "user", "content": "OK"}]
+            body["max_tokens"] = 16
+            await self._emit_status(emitter, "当前会话为空，未执行挂载", done=True)
+            return body
+
+        map_url = f"{(self.valves.public_map_base or self.valves.kos_api_url).rstrip('/')}/map"
+        traces: List[str] = []
+
+        try:
+            if not self.valves.use_host_model and self._injected_llm_caller is None:
+                await self._emit_status(emitter, "KOS 自主挂载：正在由 kos-engine 侧车执行…", done=False)
+                direct = await self._post_json(
+                    "/v1/bridge/attach/auto",
+                    {
+                        "session": session_payload,
+                        "query_text": query_text,
+                        "mode": self.valves.retrieval_mode,
+                        "top_k_per_facet": self.valves.top_k_per_facet,
+                        "max_steps": self.valves.max_auto_steps,
+                        "llm_base_url": self.valves.llm_base_url or None,
+                        "llm_api_key": self.valves.llm_api_key or None,
+                        "llm_model": self.valves.llm_model or None,
+                    },
+                )
+                traces.extend(direct.get("trace_events") or [])
+                if direct.get("status") != "committed" or not direct.get("result"):
+                    raise RuntimeError(direct.get("error") or "自主挂载未完成")
+                result = direct["result"]
+                rationale = direct.get("rationale")
+            else:
+                await self._emit_status(emitter, "KOS 自主挂载：预热五维候选与分类目录骨架…", done=False)
+                prep = await self._post_json(
+                    "/v1/bridge/attach/auto/prepare",
+                    {
+                        "query_text": query_text,
+                        "mode": self.valves.retrieval_mode,
+                        "top_k_per_facet": self.valves.top_k_per_facet,
+                        "max_steps": self.valves.max_auto_steps,
+                    },
+                )
+                if prep.get("trace_event"):
+                    traces.append(prep["trace_event"])
+                    await self._emit_status(emitter, prep["trace_event"], done=False)
+
+                sidecar_messages: List[Dict[str, Any]] = list(prep["messages"])
+                sidecar_tools: List[Dict[str, Any]] = list(prep["tools"])
+                target_model = _resolve_target_model_id(self.valves.sidecar_model_id, body, model)
+
+                result = None
+                rationale = None
+                for step in range(1, self.valves.max_auto_steps + 1):
+                    await self._emit_status(
+                        emitter,
+                        f"KOS 自主挂载（第 {step}/{self.valves.max_auto_steps} 步）：自主分析与按需树形下钻…",
+                        done=False,
+                    )
+                    if self._injected_llm_caller is not None:
+                        assistant_msg = await self._injected_llm_caller(sidecar_messages, sidecar_tools)
+                    else:
+                        assistant_msg = await _call_open_webui_host_llm(
+                            request, user, target_model, sidecar_messages, sidecar_tools
+                        )
+                    sidecar_messages.append(assistant_msg)
+                    step_res = await self._post_json(
+                        "/v1/bridge/attach/auto/step",
+                        {
+                            "session": session_payload,
+                            "assistant_message": assistant_msg,
+                            "step": step,
+                            "max_steps": self.valves.max_auto_steps,
+                        },
+                    )
+                    for ev in step_res.get("trace_events") or []:
+                        traces.append(ev)
+                        await self._emit_status(emitter, ev, done=False)
+
+                    if step_res.get("status") == "committed":
+                        result = step_res.get("result")
+                        rationale = step_res.get("rationale")
+                        break
+                    if step_res.get("status") == "failed":
+                        raise RuntimeError(step_res.get("error") or "自主挂载失败")
+                    sidecar_messages.extend(step_res.get("tool_messages") or [])
+
+                if not result:
+                    raise RuntimeError(f"在 {self.valves.max_auto_steps} 步内未能完成挂载")
+
+            collapsible = _format_collapsible_auto_attach(result, map_url, traces, rationale)
+            applied = result.get("applied_bindings") or []
+            facets_hit = len({b.get("facet_type") for b in applied})
+            _remember_deterministic_text(chat_id, collapsible)
+            await self._emit_status(
+                emitter,
+                f"已自动挂载至 Human KOS（{facets_hit} 维 · {len(applied)} 锚点）",
+                done=True,
+            )
+            _strip_model_tools(body)
+            # Minimize the unavoidable downstream Filter model turn; outlet replaces the visible bubble
+            # with the deterministic B1 <details> summary and future turns strip this command pair.
+            body["messages"] = [
+                {
+                    "role": "system",
+                    "content": (
+                        f"[Human KOS 自动挂载完成] 已挂载 {len(applied)} 个五维锚点至 DB III。"
+                        "请只回复“已挂载”。"
+                    ),
+                },
+                {"role": "user", "content": "OK"},
+            ]
+            body["max_tokens"] = 16
+            return body
+        except Exception as exc:
+            err = str(exc)
+            fail_md = (
+                f"<details>\n<summary>Human KOS 自动挂载失败（点击查看原因）</summary>\n\n"
+                f"- 原因：{err}\n"
+                f"- 备选：可使用 `/attach-manual` 进行手工检索并确认挂载。\n</details>"
+            )
+            _remember_deterministic_text(chat_id, fail_md)
+            await self._emit_status(emitter, f"KOS 自动挂载失败：{err[:120]}", done=True)
+            _strip_model_tools(body)
+            body["messages"] = [
+                {"role": "system", "content": f"[Human KOS 自动挂载失败] {err}。请只回复“挂载失败”。"},
+                {"role": "user", "content": "OK"},
+            ]
+            body["max_tokens"] = 16
+            return body
+
     async def _handle_gc(
         self,
         args: str,
@@ -261,17 +640,9 @@ class Filter:
         chat_id: str = "",
         user: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Deterministic dangling-session review, scan and cleanup.
-
-        Nothing is deleted on the listing pass: the operator sees exactly which
-        DB III sessions lost their source conversation and confirms explicitly.
-        `scan` covers the events that never arrived (kos-engine down at delete
-        time): it diffs DB III against the user's live chat ids and only *marks*.
-        """
-
         async def publish(text: str) -> None:
             if chat_id:
-                _remember_gc_text(chat_id, text)
+                _remember_deterministic_text(chat_id, f"{text}\n\n{_GC_OVERRIDE_SUFFIX}")
             await self._emit_message(emitter, text)
 
         tokens = [tok for tok in re.split(r"[\s,，;；]+", (args or "").strip()) if tok]
@@ -320,7 +691,6 @@ class Filter:
                     ),
                 },
             )
-            # Always visible in the transcript, even when the model ignores the system message.
             await publish("**Human KOS 插件输出（非模型生成）**\n\n" + checklist)
             await self._emit_status(emitter, f"发现 {len(rows)} 条待清理会话（未删除）", done=True)
             return
@@ -391,18 +761,6 @@ class Filter:
         messages: List[Dict[str, Any]],
         publish: Callable[[str], Awaitable[None]],
     ) -> None:
-        """Mark DB III rows whose chat is gone but whose event never arrived.
-
-        `chat.deleted` is fire-and-forget and swallowed on error, so a chat deleted
-        while kos-engine is down leaves a session that never becomes dangling and
-        therefore never shows up in `/attach gc`. This pass diffs DB III against
-        the user's live chat ids and only *marks* — deleting stays behind the
-        existing `confirm` step.
-
-        Incognito chats are spared by that diff (BUG-10) and would therefore never be
-        reclaimable, so the same scan ages them out by TTL (IMPR-14): expired ones are
-        marked, which feeds the very same review-and-confirm path.
-        """
         known = await self._known_chat_ids(user)
         if known is None:
             note = (
@@ -415,8 +773,6 @@ class Filter:
             await self._emit_status(emitter, "无法读取会话列表，未做标记", done=True)
             return
 
-        # Incognito chats are alive but unlistable, so they join the "still here" side of
-        # the diff instead of being condemned by it (BUG-10).
         unlisted = await self._unlisted_session_ids()
         result = await self._post_json(
             "/v1/bridge/sessions/reconcile",
@@ -431,8 +787,6 @@ class Filter:
         marked = int(result.get("newly_marked") or 0)
         orphans = list(result.get("orphans") or [])
 
-        # The same scan ages out the rows it deliberately spared (IMPR-14). Marking
-        # only: `/attach gc` lists them and `confirm` is still the delete step.
         ttl = await self._expire_unlisted_sessions()
         expired = [str(uid) for uid in (ttl.get("expired") or [])]
         renewed = [str(uid) for uid in (ttl.get("renewed") or [])]
@@ -500,16 +854,7 @@ class Filter:
             status += f"，另有 {len(expired)} 条临时会话超期"
         await self._emit_status(emitter, status, done=True)
 
-    async def _known_chat_ids(
-        self, user: Optional[Dict[str, Any]]
-    ) -> Optional[set]:
-        """Every chat id owned by the user, or None when the host APIs are unavailable.
-
-        Runs inside Open WebUI, so the ORM is imported directly instead of calling
-        back over HTTP (no token, no loopback, no extra port). Archived chats count
-        as alive: archiving does not delete the record. Returning None rather than
-        an empty set keeps a read failure from being mistaken for "all deleted".
-        """
+    async def _known_chat_ids(self, user: Optional[Dict[str, Any]]) -> Optional[set]:
         if not isinstance(user, dict) or not user.get("id"):
             return None
         try:
@@ -537,24 +882,10 @@ class Filter:
         return ids
 
     async def _unlisted_session_ids(self) -> set:
-        """DB III ids whose chat the host can never list, so the diff must treat them as live.
-
-        Reading DB III is a different question from reading the chat list: an incognito
-        chat is alive but unlistable, and diffing on the list alone would mark every
-        `/attach` performed in one as a lost session (BUG-10). A DB III read failure
-        returns an empty set, i.e. the scan keeps its previous behaviour rather than
-        vouching for rows it could not check.
-
-        Marked rows stay on the live side too. The TTL pass (IMPR-14) is a second,
-        independent rule; letting the diff condemn a TTL-marked row would relabel it as
-        "the source chat was deleted" and would also re-mark it right after the TTL pass
-        withdrew a stale mark (a chat that was used again is alive by definition).
-        """
         try:
             rows = await self._request_json(
                 "GET",
                 "/v1/bridge/sessions",
-                # The engine caps this list at 500 per call (Query(..., le=500)).
                 params={"source_client": "open_webui", "limit": 500},
             )
         except Exception:
@@ -569,13 +900,6 @@ class Filter:
         return unlisted
 
     async def _expire_unlisted_sessions(self) -> Dict[str, Any]:
-        """Apply the TTL of the sessions the diff has to spare; never delete them.
-
-        These rows are spared by the scan diff on purpose, so without a TTL of their own
-        nothing could ever reclaim them (BUG-10's known cost, withdrawn by IMPR-14).
-        A failure or a disabled TTL keeps the rest of the scan intact: the caller only
-        loses one report line.
-        """
         ttl = int(getattr(self.valves, "unlisted_session_ttl_days", 0) or 0)
         if ttl <= 0:
             return {"enabled": False, "ttl_days": 0, "marked": 0, "cleared": 0, "expired": [], "renewed": []}
@@ -615,6 +939,8 @@ class Filter:
         body: Dict[str, Any],
         __user__: Optional[Dict[str, Any]] = None,
         __event_emitter__: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        __request__: Any = None,
+        __model__: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
@@ -624,6 +950,7 @@ class Filter:
         if not user_text:
             return body
 
+        # 1. Manual confirmation commit: /attach confirm FACET:node_id ...
         m_confirm = _ATTACH_CONFIRM_RE.match(user_text)
         if m_confirm:
             bindings = _parse_confirm_bindings(m_confirm.group(1))
@@ -631,37 +958,12 @@ class Filter:
                 await self._emit_status(__event_emitter__, "未解析到有效的 FACET:node_id 绑定项", done=True)
                 return body
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
-            title = str(body.get("metadata", {}).get("title") or "").strip()
-            if not title or title.lower().startswith("/attach"):
-                # The chat title is often still unset when the confirm command is the
-                # first message, so fall back to the first real question instead of
-                # storing the raw command as the DB III title.
-                title = next(
-                    (
-                        str(m.get("content", "")).strip()[:60]
-                        for m in messages
-                        if m.get("role") == "user"
-                        and isinstance(m.get("content"), str)
-                        and not str(m.get("content", "")).lstrip().lower().startswith("/attach")
-                    ),
-                    "未命名挂载会话",
-                )
-            transcript = "\n".join(
-                f"[{m.get('role', 'user')}] {m.get('content', '')}"
-                for m in messages
-                if isinstance(m.get("content"), str)
-            )
+            session_payload, _ = self._build_session_and_query(body, messages)
             await self._emit_status(__event_emitter__, "正在校验 L1 节点并写入 DB III…", done=False)
             result = await self._post_json(
                 "/v1/bridge/attach/confirm",
                 {
-                    "session": {
-                        "source_client": "open_webui",
-                        "external_session_id": chat_id,
-                        "title": title,
-                        "content_text": transcript,
-                        "turn_count": len(messages),
-                    },
+                    "session": session_payload,
                     "bindings": bindings,
                 },
             )
@@ -672,35 +974,39 @@ class Filter:
                 + ", ".join(f"{b['facet_type']}:{b['node_id']}({b['canonical_label']})" for b in applied)
             )
             messages.insert(0, {"role": "system", "content": summary_note})
+            map_url = f"{(self.valves.public_map_base or self.valves.kos_api_url).rstrip('/')}/map"
+            collapsible = (
+                f"<details>\n<summary>Human KOS 手工挂载成功（{len(applied)} 锚点）</summary>\n\n"
+                f"- 会话记录：`{result['session']['session_uid']}`（`binding_source=user_attach`）\n"
+                f"- 2D 知识世界地图：<{map_url}>\n\n"
+                + "\n".join(
+                    f"- **[{b['facet_type']}]** `{b['node_id']}` **{b['canonical_label']}** — {b.get('breadcrumb_path', '')}"
+                    for b in applied
+                )
+                + "\n</details>"
+            )
+            _remember_deterministic_text(chat_id, collapsible)
             await self._emit_status(__event_emitter__, f"已挂载 {len(applied)} 个五维锚点至 DB III", done=True)
-            # The mount is already persisted; the model has nothing left to do here and
-            # must not be able to reach a DB III write while it explains the result.
             _strip_model_tools(body)
             return body
 
+        # 2. Deterministic garbage collection: /attach gc [scan | confirm ...]
         m_gc = _ATTACH_GC_RE.match(user_text)
         if m_gc:
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
             await self._handle_gc(m_gc.group(1) or "", __event_emitter__, messages, chat_id, __user__)
-            # Deterministic turn: no tools, so the model cannot "verify" the result
-            # against post-operation counters and contradict the plugin.
             _strip_model_tools(body)
             return body
 
-        m_propose = _ATTACH_PROPOSE_RE.match(user_text)
-        if m_propose or self.valves.auto_premount:
-            query_text = (m_propose.group(1) or "").strip() if m_propose else user_text
+        # 3. Backup manual proposal flow: /attach-manual [query] or /attach manual [query]
+        m_manual = _ATTACH_MANUAL_RE.match(user_text)
+        if m_manual:
+            query_text = (m_manual.group(1) or "").strip()
             if not query_text:
-                # Fall back to prior conversation text when user simply types `/attach`
-                query_text = " ".join(
-                    str(m.get("content", ""))
-                    for m in messages[-6:]
-                    if isinstance(m.get("content"), str) and not str(m.get("content", "")).startswith("/attach")
-                ).strip()
+                _, query_text = self._build_session_and_query(body, messages)
             if not query_text:
                 return body
-
-            await self._emit_status(__event_emitter__, "正在检索 Human KOS 五维正交分面候选…", done=False)
+            await self._emit_status(__event_emitter__, "正在检索 Human KOS 五维正交分面候选（手工模式）…", done=False)
             proposal = await self._post_json(
                 "/v1/bridge/attach/propose",
                 {
@@ -712,7 +1018,42 @@ class Filter:
             map_url = f"{(self.valves.public_map_base or self.valves.kos_api_url).rstrip('/')}/map"
             context_block = _format_proposal_context(proposal, map_url)
             messages.insert(0, {"role": "system", "content": context_block})
-            await self._emit_status(__event_emitter__, "已注入五维隔离候选池（等待人工确认挂载）", done=True)
+            await self._emit_status(__event_emitter__, "已注入五维隔离候选池（手工模式，等待 /attach confirm）", done=True)
+            return body
+
+        # 4. Default zero-friction autonomous attach: /attach [optional focus hint]
+        m_auto = _ATTACH_AUTO_RE.match(user_text)
+        if m_auto:
+            return await self._handle_auto_attach(
+                focus_hint=(m_auto.group(1) or "").strip(),
+                body=body,
+                messages=messages,
+                user=__user__,
+                emitter=__event_emitter__,
+                request=__request__,
+                model=__model__,
+            )
+
+        # 5. Normal conversation turn: strip historical KOS command pairs so KOS ops stay session-unrelated.
+        if self.valves.strip_kos_history:
+            stripped = strip_kos_command_turns(messages)
+            if stripped:
+                body["messages"] = stripped
+                messages = stripped
+
+        if self.valves.auto_premount:
+            proposal = await self._post_json(
+                "/v1/bridge/attach/propose",
+                {
+                    "query_text": user_text,
+                    "mode": self.valves.retrieval_mode,
+                    "top_k_per_facet": self.valves.top_k_per_facet,
+                },
+            )
+            map_url = f"{(self.valves.public_map_base or self.valves.kos_api_url).rstrip('/')}/map"
+            context_block = _format_proposal_context(proposal, map_url)
+            messages.insert(0, {"role": "system", "content": context_block})
+            await self._emit_status(__event_emitter__, "已静默预挂载五维候选上下文", done=True)
 
         return body
 
@@ -722,39 +1063,26 @@ class Filter:
         __user__: Optional[Dict[str, Any]] = None,
         __event_emitter__: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
-        """Make the assistant bubble deterministic on `/attach gc` turns.
-
-        The command is executed by this filter in `inlet`, before the model runs.
-        Live testing with a real model showed that no prompt hint makes it accept a
-        side effect it did not perform: it re-reads `bridge_stats` (already
-        post-operation), calls it "unchanged", and announces that nothing was
-        deleted. The model's prose is therefore discarded for this turn and the
-        bubble is rebuilt from the plugin's own output. Open WebUI persists outlet
-        changes and pushes them to the client as a `chat:outlet` event.
-        """
+        """Make the assistant bubble deterministic on autonomous /attach, /attach confirm, and /attach gc turns."""
         messages = body.get("messages")
         chat_id = str(body.get("chat_id") or "")
         if not chat_id or not isinstance(messages, list) or not messages:
             return body
 
-        plugin_text = _take_gc_text(chat_id)
-        if not plugin_text:
+        text = _take_deterministic_text(chat_id)
+        if not text:
             return body
 
-        text = f"{plugin_text}\n\n{_GC_OVERRIDE_SUFFIX}"
         for msg in reversed(messages):
             if msg.get("role") == "assistant":
                 msg["content"] = text
                 msg.pop("tool_calls", None)
-                # 0.13.x renders the structured `output` parts, not `content`; leaving the
-                # model's parts in place would keep the contradiction on screen even
-                # though the stored `content` is deterministic.
                 if isinstance(msg.get("output"), list) and msg["output"]:
                     tail = msg["output"][-1]
                     msg["output"] = [
                         {
                             "type": "message",
-                            "id": (tail.get("id") if isinstance(tail, dict) else None) or "msg_kos_gc",
+                            "id": (tail.get("id") if isinstance(tail, dict) else None) or "msg_kos_cmd",
                             "status": "completed",
                             "role": "assistant",
                             "content": [{"type": "output_text", "text": text}],
