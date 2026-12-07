@@ -29,7 +29,13 @@ except ImportError:  # pragma: no cover - fallback for mcp<2
 from kos_engine.bridge.attach import propose_attach
 from kos_engine.bridge.db import PersonalBridgeDB
 from kos_engine.bridge.serendipity import compute_topic_collections, generate_serendipity_briefing
-from kos_engine.core.models import ALL_FACETS, FacetType, RetrievalMode
+from kos_engine.core.models import (
+    ALL_FACETS,
+    FacetType,
+    RetrievalMode,
+    TaxonomyChildMode,
+    TaxonomySortBy,
+)
 from kos_engine.core.workspace import KosWorkspace
 
 MCP_APP_MIME_TYPE = "text/html;profile=mcp-app"
@@ -191,6 +197,74 @@ def create_mcp_server(
             ext_packs=ext_packs,
         )
         return subgraph.model_dump_json()
+
+    @mcp.tool()
+    def kos_get_taxonomy_atlas(
+        facet: Optional[FacetType] = None,
+        ext_packs: Optional[List[str]] = None,
+        include_l2: bool = True,
+        max_l1_per_root: int = 12,
+        max_l2_per_l1: int = 6,
+    ) -> str:
+        """Return topology-aware root/L1/L2 taxonomy overview per pack and facet (full enumeration for small sets like STANCE)."""
+        atlas = workspace.get_taxonomy_atlas(
+            facet=facet,
+            ext_packs=ext_packs,
+            max_l1_per_root=max_l1_per_root,
+            max_l2_per_l1=max_l2_per_l1,
+            include_l2=include_l2,
+        )
+        return atlas.model_dump_json()
+
+    @mcp.tool()
+    def kos_list_children(
+        node_id: str,
+        mode: TaxonomyChildMode = "auto",
+        sort_by: TaxonomySortBy = "info_content",
+        label_min: Optional[str] = None,
+        label_max: Optional[str] = None,
+        facet: Optional[FacetType] = None,
+        offset: int = 0,
+        limit: int = 50,
+        ext_packs: Optional[List[str]] = None,
+    ) -> str:
+        """List direct children of a KOS node with optional lexicographic range narrowing and leaf counts."""
+        res = workspace.list_children(
+            node_id,
+            mode=mode,
+            sort_by=sort_by,
+            label_min=label_min,
+            label_max=label_max,
+            facet=facet,
+            offset=offset,
+            limit=limit,
+            ext_packs=ext_packs,
+        )
+        return res.model_dump_json()
+
+    @mcp.tool()
+    def kos_search_subtree(
+        root_node_id: str,
+        query_text: Optional[str] = None,
+        mode: TaxonomyChildMode = "auto",
+        max_depth: int = 3,
+        leaves_only: bool = False,
+        min_ic: float = 0.0,
+        limit: int = 30,
+        ext_packs: Optional[List[str]] = None,
+    ) -> str:
+        """Execute bounded recursive BFS search inside a taxonomy subtree with optional leaf scan and query matching."""
+        res = workspace.search_subtree(
+            root_node_id,
+            query_text=query_text,
+            mode=mode,
+            max_depth=max_depth,
+            leaves_only=leaves_only,
+            min_ic=min_ic,
+            limit=limit,
+            ext_packs=ext_packs,
+        )
+        return res.model_dump_json()
 
     @mcp.tool()
     def kos_inspect_provenance(

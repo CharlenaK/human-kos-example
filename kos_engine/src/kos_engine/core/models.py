@@ -37,6 +37,9 @@ KNOWN_EXT_PACKS: Tuple[str, ...] = (
 DistTier = Literal["dist_core", "dist_ext_permissive", "dist_ext_sa", "local_only"]
 RetrievalMode = Literal["bm25", "vector", "hybrid"]
 TraversalDirection = Literal["out", "in", "both"]
+TaxonomyTopology = Literal["tree", "flat_pool", "broader_dag", "small_enum"]
+TaxonomyChildMode = Literal["auto", "parent_id", "broader"]
+TaxonomySortBy = Literal["info_content", "label", "node_id"]
 
 DEFAULT_TRAVERSAL_RELATIONS: Tuple[str, ...] = (
     "oa:cooccur",
@@ -282,3 +285,75 @@ class MapPartitionGeoJSON(BaseModel):
     max_y: float
     node_count: int
     geometry: Dict[str, Any]
+
+
+class TaxonomyNodeSummary(BaseModel):
+    node_id: str
+    facet_type: FacetType
+    pack_id: str = "core"
+    source_id: str = ""
+    canonical_label_en: Optional[str] = None
+    canonical_label_zh: Optional[str] = None
+    depth: int = 0
+    is_root: bool = False
+    info_content: float = 1.0
+    breadcrumb_path: str = ""
+    child_count: int = 0
+    is_leaf: bool = True
+    license_spdx: str = ""
+    dist_tier: str = "dist_core"
+    children: List["TaxonomyNodeSummary"] = Field(default_factory=list)
+
+
+class TaxonomyPackSection(BaseModel):
+    pack_id: str
+    pack_label: str
+    source_id: str
+    facet_type: FacetType
+    topology: TaxonomyTopology
+    total_nodes: int
+    has_embeddings: bool = True
+    max_depth: int = 0
+    navigation_hint: str = ""
+    roots: List[TaxonomyNodeSummary] = Field(default_factory=list)
+
+
+class TaxonomyAtlasResponse(BaseModel):
+    active_packages: List[str] = Field(default_factory=list)
+    facets_included: List[FacetType] = Field(default_factory=list)
+    sections: List[TaxonomyPackSection] = Field(default_factory=list)
+    license_boundary: LicenseBoundaryReport = Field(default_factory=LicenseBoundaryReport)
+
+
+class TaxonomyChildrenResponse(BaseModel):
+    parent_node: TaxonomyNodeSummary
+    mode: TaxonomyChildMode = "auto"
+    effective_mode: Literal["parent_id", "broader"] = "parent_id"
+    total_children: int = 0
+    offset: int = 0
+    limit: int = 50
+    has_more: bool = False
+    sort_by: TaxonomySortBy = "info_content"
+    label_min: Optional[str] = None
+    label_max: Optional[str] = None
+    children: List[TaxonomyNodeSummary] = Field(default_factory=list)
+    license_boundary: LicenseBoundaryReport = Field(default_factory=LicenseBoundaryReport)
+
+
+class SubtreeSearchMatch(BaseModel):
+    node: TaxonomyNodeSummary
+    relative_depth: int
+    match_score: float = 0.0
+
+
+class TaxonomySubtreeResponse(BaseModel):
+    root_node: TaxonomyNodeSummary
+    query_text: Optional[str] = None
+    mode: TaxonomyChildMode = "auto"
+    effective_mode: Literal["parent_id", "broader"] = "parent_id"
+    max_depth: int = 3
+    leaves_only: bool = False
+    visited_count: int = 0
+    truncated: bool = False
+    matches: List[SubtreeSearchMatch] = Field(default_factory=list)
+    license_boundary: LicenseBoundaryReport = Field(default_factory=LicenseBoundaryReport)

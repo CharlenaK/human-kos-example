@@ -12,12 +12,28 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from kos_engine.bridge.attach import confirm_attach, propose_attach
+from kos_engine.bridge.auto_attach import (
+    execute_auto_attach_step,
+    prepare_auto_attach,
+    run_auto_attach,
+)
 from kos_engine.bridge.db import PersonalBridgeDB
 from kos_engine.bridge.importers.cherry_studio import import_cherry_studio_backup
 from kos_engine.bridge.importers.open_webui import import_open_webui_export
-from kos_engine.bridge.models import AttachConfirmRequest
+from kos_engine.bridge.models import (
+    AttachConfirmRequest,
+    AutoAttachDirectRequest,
+    AutoAttachPrepareRequest,
+    AutoAttachStepRequest,
+)
 from kos_engine.bridge.serendipity import compute_topic_collections, generate_serendipity_briefing
-from kos_engine.core.models import ALL_FACETS, FacetType, RetrievalMode
+from kos_engine.core.models import (
+    ALL_FACETS,
+    FacetType,
+    RetrievalMode,
+    TaxonomyChildMode,
+    TaxonomySortBy,
+)
 from kos_engine.core.pack_labels import pack_display_names
 from kos_engine.core.workspace import KosWorkspace
 
@@ -61,6 +77,18 @@ class TraverseRequest(BaseModel):
 class ProvenanceInspectRequest(BaseModel):
     node_ids: Optional[List[str]] = None
     pack_ids: Optional[List[str]] = None
+
+
+class SubtreeSearchRequest(BaseModel):
+    root_node_id: str
+    query_text: Optional[str] = None
+    mode: TaxonomyChildMode = "auto"
+    max_depth: int = Field(3, ge=1, le=6)
+    leaves_only: bool = False
+    min_ic: float = 0.0
+    limit: int = Field(30, ge=1, le=100)
+    max_visited: int = Field(1500, ge=50, le=5000)
+    ext_packs: Optional[List[str]] = None
 
 
 class AttachProposeRequest(BaseModel):
@@ -311,6 +339,78 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/v1/taxonomy/atlas")
+    def api_taxonomy_atlas(
+        facet: Optional[FacetType] = Query(None),
+        ext_packs: Optional[str] = Query(None, description="Comma-separated extension pack ids"),
+        include_l2: bool = Query(True),
+        max_l1_per_root: int = Query(12, ge=1, le=50),
+        max_l2_per_l1: int = Query(6, ge=1, le=20),
+    ) -> Dict[str, Any]:
+        try:
+            packs = [p.strip() for p in ext_packs.split(",") if p.strip()] if ext_packs else None
+            atlas = workspace.get_taxonomy_atlas(
+                facet=facet,
+                ext_packs=packs,
+                max_l1_per_root=max_l1_per_root,
+                max_l2_per_l1=max_l2_per_l1,
+                include_l2=include_l2,
+            )
+            return atlas.model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/taxonomy/children/{node_id:path}")
+    def api_taxonomy_children(
+        node_id: str,
+        mode: TaxonomyChildMode = Query("auto"),
+        sort_by: TaxonomySortBy = Query("info_content"),
+        label_min: Optional[str] = Query(None),
+        label_max: Optional[str] = Query(None),
+        facet: Optional[FacetType] = Query(None),
+        offset: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=200),
+        ext_packs: Optional[str] = Query(None, description="Comma-separated extension pack ids"),
+    ) -> Dict[str, Any]:
+        try:
+            packs = [p.strip() for p in ext_packs.split(",") if p.strip()] if ext_packs else None
+            res = workspace.list_children(
+                node_id,
+                mode=mode,
+                sort_by=sort_by,
+                label_min=label_min,
+                label_max=label_max,
+                facet=facet,
+                offset=offset,
+                limit=limit,
+                ext_packs=packs,
+            )
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/taxonomy/search-subtree")
+    def api_taxonomy_search_subtree(req: SubtreeSearchRequest) -> Dict[str, Any]:
+        try:
+            res = workspace.search_subtree(
+                req.root_node_id,
+                query_text=req.query_text,
+                mode=req.mode,
+                max_depth=req.max_depth,
+                leaves_only=req.leaves_only,
+                min_ic=req.min_ic,
+                limit=req.limit,
+                max_visited=req.max_visited,
+                ext_packs=req.ext_packs,
+            )
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/provenance/inspect")
     def api_provenance(req: ProvenanceInspectRequest) -> Dict[str, Any]:
         try:
@@ -367,6 +467,27 @@ def create_app(
             return res.model_dump()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/bridge/attach/auto/prepare")
+    def api_attach_auto_prepare(req: AutoAttachPrepareRequest) -> Dict[str, Any]:
+        try:
+            res = prepare_auto_attach(workspace, req)
+            return res.model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/bridge/attach/auto/step")
+    def api_attach_auto_step(req: AutoAttachStepRequest) -> Dict[str, Any]:
+        try:
+            res = execute_auto_attach_step(workspace, bridge_db, req)
+            return res.model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/bridge/attach/auto")
+    async def api_attach_auto(req: AutoAttachDirectRequest) -> Dict[str, Any]:
+        res = await run_auto_attach(workspace, bridge_db, req)
+        return res.model_dump()
 
     @app.get("/v1/bridge/sessions")
     def api_bridge_sessions(

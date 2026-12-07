@@ -47,7 +47,7 @@ class FacetBinding(BaseModel):
     canonical_label: str = ""
     breadcrumb_path: str = ""
     confidence: float = 1.0
-    binding_source: Literal["user_attach", "auto_propose", "import"] = "user_attach"
+    binding_source: Literal["user_attach", "auto_attach", "auto_propose", "import"] = "user_attach"
     attached_at: Optional[str] = None
 
 
@@ -68,6 +68,70 @@ class AttachConfirmResponse(BaseModel):
     applied_bindings: List[FacetBinding]
     reconnected_by_fingerprint: bool = False
     license_boundary: LicenseBoundaryReport
+
+
+class AutoAttachPrepareRequest(BaseModel):
+    query_text: str = Field(..., min_length=1)
+    mode: Literal["bm25", "vector", "hybrid"] = "hybrid"
+    top_k_per_facet: int = Field(6, ge=1, le=20)
+    ext_packs: Optional[List[str]] = None
+    use_cn_alias_bridge: bool = False
+    max_steps: int = Field(4, ge=1, le=8)
+    include_l2_atlas: bool = False
+
+
+class AutoAttachPrepareResponse(BaseModel):
+    messages: List[Dict[str, Any]]
+    tools: List[Dict[str, Any]]
+    prewarm_counts: Dict[str, int] = Field(default_factory=dict)
+    trace_event: str = ""
+    license_boundary: LicenseBoundaryReport
+
+
+class AutoAttachStepRequest(BaseModel):
+    session: SessionInput
+    assistant_message: Dict[str, Any]
+    step: int = Field(1, ge=1, le=12)
+    max_steps: int = Field(4, ge=1, le=8)
+    ext_packs: Optional[List[str]] = None
+    dry_run: bool = False
+
+
+class AutoAttachStepResponse(BaseModel):
+    status: Literal["continue", "committed", "failed"]
+    tool_messages: List[Dict[str, Any]] = Field(default_factory=list)
+    trace_events: List[str] = Field(default_factory=list)
+    result: Optional[AttachConfirmResponse] = None
+    planned_bindings: List[FacetBinding] = Field(default_factory=list)
+    rationale: Optional[str] = None
+    error: Optional[str] = None
+
+
+class AutoAttachDirectRequest(BaseModel):
+    session: SessionInput
+    query_text: str = Field(..., min_length=1)
+    mode: Literal["bm25", "vector", "hybrid"] = "hybrid"
+    top_k_per_facet: int = Field(6, ge=1, le=20)
+    ext_packs: Optional[List[str]] = None
+    use_cn_alias_bridge: bool = False
+    max_steps: int = Field(4, ge=1, le=8)
+    include_l2_atlas: bool = False
+    llm_base_url: Optional[str] = None
+    llm_api_key: Optional[str] = None
+    llm_model: Optional[str] = None
+    llm_timeout_seconds: float = Field(45.0, ge=5.0, le=180.0)
+    dry_run: bool = False
+
+
+class AutoAttachDirectResponse(BaseModel):
+    status: Literal["committed", "failed"]
+    steps_used: int = 0
+    elapsed_ms: float = 0.0
+    trace_events: List[str] = Field(default_factory=list)
+    result: Optional[AttachConfirmResponse] = None
+    planned_bindings: List[FacetBinding] = Field(default_factory=list)
+    rationale: Optional[str] = None
+    error: Optional[str] = None
 
 
 class NodeActivationRecord(BaseModel):
