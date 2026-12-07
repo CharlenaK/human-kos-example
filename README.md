@@ -119,7 +119,7 @@ Now open **[`http://127.0.0.1:8787/map`](http://127.0.0.1:8787/map)** in your br
 
 ## 🔌 Connecting to Open WebUI (Optional)
 
-Want to use `/attach`, the embedded 2D map tab, and scheduled weekly briefings directly inside **Open WebUI (`v0.13.4+`)**?
+Want to use `/attach`, the embedded 2D map tab, and scheduled weekly briefings directly inside **Open WebUI (`v0.13.5+`)**?
 
 Because this kit connects purely through Open WebUI's official extension points (**MCP + MCP Apps + Python Functions + Automations**), you do **not** need to fork or rebuild Open WebUI. Follow the step-by-step setup guide in [`docs/OPEN_WEBUI_GUIDE.md`](./docs/OPEN_WEBUI_GUIDE.md).
 

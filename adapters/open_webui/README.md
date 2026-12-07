@@ -1,13 +1,13 @@
-# Open WebUI `v0.13.4` 零 Fork 薄接入套件
+# Open WebUI `v0.13.5` 零 Fork 薄接入套件
 
-本目录提供面向 **Open WebUI `v0.13.4`** 的零源码修改（Zero-Fork）参考接入层，严格遵循 Phase 2 锁定结论（DEC-28 / G-05a=C / G-05b=1）：
+本目录提供面向 **Open WebUI `v0.13.5`** 的零源码修改（Zero-Fork）参考接入层，严格遵循 Phase 2 锁定结论（DEC-28 / G-05a=C / G-05b=1）：
 
 - **0 行 Open WebUI 源码修改**：全部 L2 Adapter Contract、L3 DB III（`personal_bridge.sqlite`）与 2D WebGL 知识世界地图均由独立进程 `kos-engine` 托管；不修改也不重分发 Open WebUI 本体，不触发其 50 用户品牌限制条款。
 - **旁路原生知识库、直连 L1**：不将 84,552 个 KOS 节点导入 Open WebUI 的 Chroma/向量库，避免存储翻倍与图谱边结构丢失。
 
 ## 套件内容
 
-| 文件 | 角色 | 对接 Open WebUI `v0.13.4` 原生扩展位 |
+| 文件 | 角色 | 对接 Open WebUI `v0.13.5` 原生扩展位 |
 | :--- | :--- | :--- |
 | [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 五维候选召回、DB III 确认写回、`/attach gc` 待清理对账 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
 | [`functions/kos_explore_action.py`](<functions/kos_explore_action.py>) | 一键沿边 2-hop 拓扑探索与 2D 地图跳转 | 管理员面板 → 函数（Action 按钮） |
@@ -62,13 +62,13 @@
 
 ### `/attach gc` 为什么是「确定性回合」
 
-`/attach gc` 在 `inlet` 里执行，早于模型。实测（DeepSeek-V4.1-Flash + 真 Docker 版 OWUI 0.13.4）表明：**任何提示词都无法让模型承认一个它没有亲手执行的动作**——它会再读一次 `bridge_stats`，看到的是操作后的数字，于是宣布「计数没变，什么也没删」，与插件的可见输出直接冲突；即使把工具全部剥离，它仍以「我无法核实」为由拒认。
+`/attach gc` 在 `inlet` 里执行，早于模型。实测（DeepSeek-V4.1-Flash + 真 Docker 版 OWUI 0.13.4；2026-12-07 在 0.13.5 上复测通过）表明：**任何提示词都无法让模型承认一个它没有亲手执行的动作**——它会再读一次 `bridge_stats`，看到的是操作后的数字，于是宣布「计数没变，什么也没删」，与插件的可见输出直接冲突；即使把工具全部剥离，它仍以「我无法核实」为由拒认。
 
 因此这两条路径被拆成确定性链路：
 
 - `inlet` 剥掉本轮的 `tool_ids` / `tools` / `tool_servers`，模型没有可自证的入口；
 - 插件输出用 `message` 事件直接写进对话（前缀「Human KOS 插件输出（非模型生成）」）；
-- `outlet` 用插件自己的输出重建该回合的 `content` **与** `output`，模型的话术不再进入可见气泡（0.13.4 渲染的是结构化 `output`，只改 `content` 不够）。
+- `outlet` 用插件自己的输出重建该回合的 `content` **与** `output`，模型的话术不再进入可见气泡（0.13.x 渲染的是结构化 `output`，只改 `content` 不够）。
 
 ### 批量删除（`chat.deleted_all`）的边界
 

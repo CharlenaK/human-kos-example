@@ -1,4 +1,4 @@
-"""FastMCP Server (stdio + Streamable HTTP) with Open WebUI v0.13.4 MCP Apps support.
+"""FastMCP Server (stdio + Streamable HTTP) with Open WebUI v0.13.5 MCP Apps support.
 
 Exposes the read-only L2 Adapter Contract v1.0 tools, the L3 `/attach` *proposal* tool and
 the controlled serendipity briefing tools, plus the `ui://kos-engine/map` MCP App resource
@@ -38,7 +38,7 @@ MCP_APP_MAX_BYTES = 5 * 1024 * 1024
 
 
 def build_mcp_app_ui_meta(api_origin: str = "http://127.0.0.1:8787") -> Dict[str, Any]:
-    """Build `_meta.ui` payload matching Open WebUI v0.13.4 `utils/mcp/apps.py`.
+    """Build `_meta.ui` payload matching Open WebUI v0.13.4 `utils/mcp/apps.py` (unchanged in v0.13.5).
 
     Open WebUI derives the sandbox CSP from the **resource** metadata
     (`resources/read` content `_meta`, falling back to `resources/list`), not from

@@ -1,6 +1,6 @@
 # 把 Human KOS 接进 Open WebUI（零改源码图文指南）
 
-> 适用：Open WebUI `v0.13.4` 及以上；`kos-engine` 可以在本机跑，也可以在 Docker 里跑。
+> 适用：Open WebUI `v0.13.5` 及以上（`v0.13.4` 亦兼容，见 `Maintenance_Backlog.md` §5.2 的 2026-12-07 复测结论）；`kos-engine` 可以在本机跑，也可以在 Docker 里跑。
 > 目标：装完之后，你在聊天框里输入 `/attach 某个话题`，就能拿到五个维度的知识锚点；点消息上的按钮，就能看 2D 知识地图。
 
 ---
