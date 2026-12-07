@@ -8,7 +8,7 @@ Run from `kos_engine/`:
 # Design System static token & radius guard
 python ../docs/design-rules/tokens_guard.py --check
 
-# Full Python conformance & Open WebUI v0.13.4 contract test suite (23 tests)
+# Full Python conformance & Open WebUI v0.13.5 contract test suite (23 tests)
 uv run pytest tests/ ../adapters/open_webui/tests/ -v
 
 # Quick CLI health probe
@@ -21,7 +21,7 @@ uv run kos-engine --core /path/to/human_kos_core.sqlite probe
 | `tests/test_bridge_and_importers.py` | DB III L1-collision guard, `/attach` propose + confirm, R4 content-fingerprint cross-client reconnection, activation half-life decay, dynamic `Named Topic Collections`, deterministic Serendipity Briefing, Open WebUI &amp; synthetic Cherry Studio SQLite/JSON idempotent importers | **4 / 4 PASS** |
 | `tests/test_api_and_mcp.py` | FastAPI `/v1/*` full loop + `mcp` `MCPServer` tools &amp; `ui://kos-engine/map` MCP App resource (`< 5 MB`) | **2 / 2 PASS** |
 | `tests/test_design_system_guard.py` | `tokens.dtcg.json` Light/Dark parity, `tokens.css` freshness, zero raw hex/rgb/off-ladder radii/numeric z-index | **1 / 1 PASS** |
-| `adapters/open_webui/tests/test_open_webui_contracts.py` | Open WebUI `v0.13.4` `apps.py` CSP/5MB/0-CDN validation, RRULE validity, Filter `/attach` + Action 2-hop end-to-end ASGI tests | **3 / 3 PASS** |
+| `adapters/open_webui/tests/test_open_webui_contracts.py` | Open WebUI `v0.13.5` `apps.py` CSP/5MB/0-CDN validation, RRULE validity, Filter `/attach` + Action 2-hop end-to-end ASGI tests | **3 / 3 PASS** |
 
 ## 2. Performance Benchmarks (Reference Hardware, CPU-Only)
 
