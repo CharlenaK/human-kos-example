@@ -12,6 +12,8 @@ Release procedures and verification gates are defined in [`docs/RELEASE_CHECKLIS
 ## [Unreleased]
 
 ### Added
+- **`IMPR-01` / `IMPR-05`**: Added GitHub Actions CI workflow (`.github/workflows/ci.yml`) and `.gitattributes` running `tokens_guard.py --check`, frontend `pnpm build`, `< 5 MB` zero-CDN map bundle assertions, `static/map/index.html` build-sync verification, public L1 release caching, full `pytest` suite, and `kos-engine probe`.
+- **`IMPR-06`**: Documented the key dependency minimum & locked version table in [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) §5 and expanded `tests/test_dependency_declarations.py` to verify all runtime and dev dependency floors against `uv.lock`.
 - **`FEAT-19`**: Session-unrelated Open WebUI adapter — zero-bubble `Human KOS Auto-Attach Action` (`adapters/open_webui/functions/kos_auto_attach_action.py`) with compact `StatusHistory` UI, plus Filter `/attach` autonomous sidecar mode, `/attach-manual` fallback, B1 collapsible `<details>` output, and automatic KOS command history stripping from normal LLM turns (`4575aaa`, PR #8).
 - **`FEAT-18`**: L2 autonomous `/attach` orchestrator (`kos_engine/bridge/auto_attach.py`) with host-callback `prepare`/`step` routes and direct sidecar `POST /v1/bridge/attach/auto`, L1 existence/facet/non-root validation, and idempotent DB III commits (`binding_source=auto_attach`) (`2d7552d`, PR #8).
 - **`FEAT-17`**: L2 hierarchical taxonomy navigation primitives (`atlas`, `list_children`, `search_subtree`) with zero L1 changes, exposed via HTTP and 3 new read-only MCP tools (13 read-only MCP tools total) (`2d7552d`, PR #8).

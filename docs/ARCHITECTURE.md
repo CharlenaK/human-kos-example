@@ -36,3 +36,26 @@ A single pure-Python core projects simultaneously to:
 - **WebGL Nodes &amp; Edges**: Sigma.js v4 + Graphology with permanently pinned `customBBox({ x: [0, 10000], y: [0, 10000] })` (zero viewport-reload camera drift), `minCameraRatio: 0.0005` (2,000× zoom), bounded `zoomToSizeRatioFunction`, and deterministic golden-angle micro-spread for near-coincident L1 nodes (strictly visual-only; L1 untouched).
 - **Synced Canvas2D Underlay &amp; Label Overlay**: Voronoi GeoJSON underlay + native OS Canvas2D labels (immune to WebGL SDF CJK glyph atlas overflow) with 2D bounding-box anti-overlap, viewport edge clamping, and full-title hover pill.
 - **Built-in Diagnostics**: `window.__KOS_DIAG__.runFullSuite()` captures 3-phase snapshots (`T0_BEFORE` → `T1_AFTER_ACTION` → `T2_AFTER_VIEWPORT_UPDATE`) and pairs with `kos_engine/web/bombadil.spec.ts` (`@antithesishq/bombadil`).
+
+## 5. Key Dependency Minimum &amp; Locked Versions (`IMPR-06`)
+
+All Python runtime and development floors are declared in [`kos_engine/pyproject.toml`](../kos_engine/pyproject.toml), locked in [`kos_engine/uv.lock`](../kos_engine/uv.lock), and enforced by [`kos_engine/tests/test_dependency_declarations.py`](../kos_engine/tests/test_dependency_declarations.py).
+
+| Component | Package | Declared Floor | Locked Baseline | Role |
+| :--- | :--- | :--- | :--- | :--- |
+| Runtime | `python` | `>=3.11` | `3.11.8` | Core interpreter (`tomllib`, `sqlite3`, typing) |
+| Backend | `fastapi` | `>=0.115.0` | `0.165.0` | Local HTTP / Viewport API (`/v1/*`, `/map`) |
+| Backend | `uvicorn` | `>=0.32.0` | `0.54.0` | ASGI server for FastAPI |
+| Backend | `pydantic` | `>=2.9.0` | `2.14.4` | Request/response schema validation |
+| Backend | `mcp` | `>=2.3.0` | `2.3.0` | Official MCP 2.x `MCPServer` (`stdio` / `streamable-http` + MCP Apps) |
+| Backend | `numpy` | `>=1.26.0` | `2.4.6` (Py 3.11) / `2.5.5` (Py 3.12+) | `int8` embedding dequantization &amp; cosine scoring |
+| Backend | `onnxruntime` | `>=1.19.0` | `1.32.0` | CPU ONNX inference for `intfloat/multilingual-e5-small` |
+| Backend | `tokenizers` | `>=0.20.0` | `0.23.3` | Fast tokenizer for E5 query encoding |
+| Backend | `httpx` | `>=0.27.0` | `0.28.1` | Async HTTP client (direct auto-attach &amp; tests) |
+| Backend | `python-dateutil` | `>=2.9.0` | `4.0.0` | ISO timestamp &amp; recurrence parsing |
+| Dev / Test | `pytest` | `>=8.3.0` | `9.2.0` | Contract &amp; unit test runner |
+| Dev / Test | `pytest-asyncio` | `>=0.24.0` | `1.5.0` | Async MCP / adapter contract tests |
+| Frontend | `sigma` | `^4.0.6` | `4.0.6` | WebGL 2D Knowledge World Map renderer |
+| Frontend | `graphology` | `^0.26.0` | `0.26.0` | In-memory graph model for Sigma.js |
+| Frontend | `vite` / `vite-plugin-singlefile` | `^6.2.0` / `^2.2.0` | `6.4.6` / `2.3.4` | Single-file zero-CDN bundle (`static/map/index.html`, `< 5 MB`) |
+

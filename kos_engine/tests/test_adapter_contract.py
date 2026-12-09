@@ -192,7 +192,8 @@ def test_fts5_chinese_bm25_p95_under_20ms(workspace: KosWorkspace) -> None:
 
     latencies_ms.sort()
     p95 = latencies_ms[int(len(latencies_ms) * 0.95) - 1]
-    assert p95 < 20.0, f"FTS5 BM25 P95 too slow: {p95:.2f} ms (median={statistics.median(latencies_ms):.2f} ms)"
+    budget_ms = float(os.environ.get("KOS_FTS5_P95_BUDGET_MS", "20.0"))
+    assert p95 < budget_ms, f"FTS5 BM25 P95 too slow: {p95:.2f} ms (budget={budget_ms:.1f} ms, median={statistics.median(latencies_ms):.2f} ms)"
 
 
 def test_onnx_e5_hybrid_zscore_and_fallback(workspace: KosWorkspace) -> None:
