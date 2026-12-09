@@ -229,12 +229,17 @@ jobs:
         env:
           KOS_CORE_DB: ${{ runner.temp }}/human_kos_l1/human_kos_core.sqlite
           KOS_EXT_DIR: ${{ runner.temp }}/human_kos_l1/human_kos_ext
+          KOS_PROBE_JSON: ${{ runner.temp }}/kos_probe.json
         run: |
-          uv run kos-engine --core "$KOS_CORE_DB" --ext-dir "$KOS_EXT_DIR" probe | python - <<'PY'
+          # `python - <<'PY'` takes its script from the heredoc, so it cannot read the
+          # probe output from a pipe; write the JSON to a file and assert on that.
+          uv run kos-engine --core "$KOS_CORE_DB" --ext-dir "$KOS_EXT_DIR" probe > "$KOS_PROBE_JSON"
+          python - <<'PY'
           import json
-          import sys
+          import os
+          from pathlib import Path
 
-          payload = json.load(sys.stdin)
+          payload = json.loads(Path(os.environ["KOS_PROBE_JSON"]).read_text(encoding="utf-8"))
           print(json.dumps(payload, ensure_ascii=False, indent=2))
           assert payload.get("ok") is True, payload
           assert payload.get("schema_version") == "1.0.0", payload
