@@ -245,3 +245,17 @@ jobs:
           assert payload.get("schema_version") == "1.0.0", payload
           assert payload.get("core_nodes") == 84552, payload
           PY
+
+      - name: Run performance baseline regression report (IMPR-10)
+        working-directory: kos_engine
+        env:
+          KOS_CORE_DB: ${{ runner.temp }}/human_kos_l1/human_kos_core.sqlite
+          KOS_EXT_DIR: ${{ runner.temp }}/human_kos_l1/human_kos_ext
+        # WARN rows emit ::warning:: and never break the job; only a hard-threshold
+        # FAIL exits non-zero. The ONNX encoder is soft-only and SKIPped in CI.
+        run: |
+          uv run python scripts/perf_report.py \
+            --profile ci \
+            --github-annotations \
+            --json-out "${{ runner.temp }}/perf_report.json" \
+            --summary-out "$GITHUB_STEP_SUMMARY"

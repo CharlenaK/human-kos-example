@@ -29,6 +29,13 @@ This checklist defines the required gates before and after cutting a GitHub Rele
   uv run kos-engine probe
   ```
   - [ ] Confirms `core_nodes = 84552` and `encoder_available = true`.
+- [ ] **Performance baseline report (IMPR-10)**:
+  ```bash
+  cd kos_engine
+  uv run python scripts/perf_report.py --profile local
+  ```
+  - [ ] `FAIL` count is `0`; review any `WARN` row before tagging.
+  - [ ] `ONNX` is advisory only: it is `SKIP`ped when the `multilingual-e5-small` folder is absent and never blocks a release.
 - [ ] **Hygiene & boundary scan**:
   - [ ] `loopx check --scan-path "human_kos_example/"` (or manual audit) reports `0 errors` and `0 warnings`: no personal data, `.sqlite` binaries, credentials, or local machine paths in tracked files.
   - [ ] L1 release assets (`kos_build/release/`) are untouched and `Client Reference/` has zero modifications.

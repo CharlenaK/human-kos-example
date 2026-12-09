@@ -21,6 +21,7 @@
   <a href="#-get-started-in-3-minutes">Get Started</a> |
   <a href="#-what-you-can-do">Features</a> |
   <a href="#-documentation">Technical Docs</a> |
+  <a href="#-roadmap">Roadmap</a> |
   <a href="./CONTRIBUTING.md">Contributing</a> |
   <a href="./LICENSE/">Licenses &amp; Credits</a>
 </h4>
@@ -37,6 +38,7 @@
 - 🚀 [Get Started in 3 Minutes](#-get-started-in-3-minutes)
 - 🔌 [Connecting to Open WebUI (Optional)](#-connecting-to-open-webui-optional)
 - 📚 [Documentation](#-documentation)
+- 📜 [Roadmap](#-roadmap)
 - 🤝 [Contributing](#-contributing)
 - ⚖️ [Licenses &amp; Credits](#%EF%B8%8F-licenses--credits)
 
@@ -149,6 +151,20 @@ Please read [**`CONTRIBUTING.md`**](./CONTRIBUTING.md) before opening a Pull Req
 1. Keep the shared L1 Atlas strictly read-only and never commit personal chat logs or `.sqlite` files.
 2. When editing UI styles, update [`docs/design-rules/tokens.dtcg.json`](./docs/design-rules/tokens.dtcg.json) and verify with `python docs/design-rules/tokens_guard.py --check`.
 3. Run the automated test suite (`cd kos_engine && uv run pytest tests/ ../adapters/open_webui/tests/`) before submitting.
+
+---
+
+## 📜 Roadmap
+
+- **`v0.1.0` — Reference implementation** ✅ *Released* (2026-11-23, tag `45d4998`)
+  - Standalone `kos-engine`, the self-contained 2D Knowledge World Map, the private `personal_bridge.sqlite` ledger, and the zero-fork Open WebUI kit.
+- **Unreleased on `main`** 🚧 *Queued for `v0.1.1`*
+  - The `D-01`–`D-15` deployment fixes, the `BUG` fixes tracked in the ledger, `FEAT-13`–`FEAT-19` (taxonomy navigation, autonomous `/attach`, session-unrelated adapter), plus CI, changelog, dependency floors, and the performance baseline report (`IMPR-01`, `IMPR-02`, `IMPR-05`, `IMPR-06`, `IMPR-08`, `IMPR-10`, `IMPR-14`). See [`CHANGELOG.md`](./CHANGELOG.md).
+- **Planned**
+  - `IMPR-03`: cut `v0.1.1` and publish release notes for the fixes above.
+  - `FEAT-10`: one-command download and SHA-256 verification of extension packs.
+  - `FEAT-09`: map accessibility and full keyboard navigation without breaking the `<= 5 MB` single-file bundle.
+  - `FEAT-02` / `FEAT-03` / `FEAT-04`: pluggable briefing generator, DSH adapter, and a SiYuan adapter after a licence review.
 
 ---
 
