@@ -64,6 +64,9 @@
 ### 🗺️ **直观缩放的二维知识世界地图**
 8.4 万个中英双语概念按五大维度清晰着色。支持平滑平移与最高 2,000 倍深度放大，中文标签清晰不乱码，点开节点即可查看定义、面包屑路径并一键发起新探索。
 
+### ⌨️ **完全键盘可达**
+聚焦地图后可用方向键平移、`+`／`-` 缩放、`0`／`Home` 重置视口；标签页、分面、LoD、检索结果与节点抽屉均可 Tab 到达，状态变化会通过读屏播报。
+
 ### 🧭 **五维对话锚定（`/attach`）与映射工作台**
 在工作台里输入一段对话主题（或在 Open WebUI 中输入 `/attach`），五个维度分别给出候选概念，避免多义词互相串台；勾选确认后即写入你的本地个人账本。
 
@@ -80,6 +83,16 @@
 不需要安装 Docker，不需要注册账号，也不需要配置云端服务。
 
 ### 第 1 步：下载知识图谱文件
+
+想一条命令搞定？在 `kos_engine/` 目录执行：
+
+```bash
+uv run kos-engine fetch-l1 --dest ../my-kos-data
+```
+
+命令会从公开 Release 下载 `human_kos_core.sqlite` 与全部扩展包，逐个按 `MANIFEST.json` 校验 SHA-256，并自动写成 `human_kos_ext/` 布局。可加 `--packs unesco,lcsh` 只取指定包，或用 `--verify-only` 校验已有目录。
+
+也可以手动下载：
 
 前往 [**Human KOS Releases 页面**](https://github.com/CharlenaK/human-kos/releases/latest) 下载核心文件 **`human_kos_core.sqlite`**（约 238 MB）。
 
@@ -166,11 +179,9 @@ uv run kos-engine --core <你的路径>/my-kos-data/human_kos_core.sqlite serve 
 - **`v0.1.0` — 参考实现** ✅ *已发布*（2026-11-23，标签 `45d4998`）
   - 独立 `kos-engine`、自包含 2D 知识世界地图、本地私有 `personal_bridge.sqlite` 账本与 Open WebUI 零改源码套件。
 - **`main` 上待发版** 🚧 *随 `v0.1.1` 发布*
-  - `D-01`～`D-15` 部署修复、台账内各 `BUG` 修复、`FEAT-13`～`FEAT-19`（树形检索、自主 `/attach`、会话无关适配器），以及 CI、`CHANGELOG`、依赖下限与性能基线报告（`IMPR-01`／`02`／`05`／`06`／`08`／`10`／`14`）。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
+  - `D-01`～`D-15` 部署修复、台账内各 `BUG` 修复、`FEAT-13`～`FEAT-19`（树形检索、自主 `/attach`、会话无关适配器），以及 CI、`CHANGELOG`、依赖下限、性能基线报告、L1 一键获取与键盘／读屏导航（`IMPR-01`／`02`／`05`／`06`／`08`／`10`／`14`、`FEAT-09`／`10`）。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
 - **计划中**
   - `IMPR-03`：发布 `v0.1.1` 并写出上述修复的发版说明。
-  - `FEAT-10`：扩展包一条命令下载与 SHA-256 校验。
-  - `FEAT-09`：地图可访问性与完整键盘导航，且单文件产物仍 `<= 5 MB`。
   - `FEAT-02`／`FEAT-03`／`FEAT-04`：可替换简报生成器、DSH 适配器、许可评估后的思源笔记适配器。
 
 ---

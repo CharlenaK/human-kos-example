@@ -376,6 +376,25 @@ export class KnowledgeWorldMap {
     }, 250);
   }
 
+  /** FEAT-9: keyboard pan in normalized camera space (0..1). */
+  panBy(dx: number, dy: number): void {
+    const camera = this.sigma.getCamera();
+    const state = camera.getState();
+    const clamp = (value: number) => Math.min(0.98, Math.max(0.02, value));
+    camera.animate(
+      { x: clamp(state.x + dx), y: clamp(state.y + dy), ratio: state.ratio },
+      { duration: 160 },
+    );
+  }
+
+  /** FEAT-9: keyboard zoom; factor < 1 zooms in, > 1 zooms out. */
+  zoomBy(factor: number): void {
+    const camera = this.sigma.getCamera();
+    const state = camera.getState();
+    const ratio = Math.min(3.0, Math.max(0.0005, state.ratio * factor));
+    camera.animate({ x: state.x, y: state.y, ratio }, { duration: 160 });
+  }
+
   focusNode(node: PinnedNode): void {
     if (this.viewportTimer !== null) {
       window.clearTimeout(this.viewportTimer);

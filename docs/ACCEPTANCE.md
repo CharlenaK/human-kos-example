@@ -8,7 +8,7 @@ Run from `kos_engine/`:
 # Design System static token & radius guard
 python ../docs/design-rules/tokens_guard.py --check
 
-# Full Python conformance & Open WebUI v0.14.0 contract test suite (23 tests)
+# Full Python conformance & Open WebUI v0.14.0 contract test suite (76 tests)
 uv run pytest tests/ ../adapters/open_webui/tests/ -v
 
 # Quick CLI health probe
@@ -27,11 +27,13 @@ uv run kos-engine --core /path/to/human_kos_core.sqlite probe
 
 - **Chinese FTS5 BM25 (single isolated facet)**: P50 = **3.52 ms**, P95 = **14.29 ms** (`< 20 ms` target)
 - **ONNX Runtime `multilingual-e5-small` query encode (CPU, zero PyTorch)**: **5.64 ms** (`384d` L2-normalized)
-- **Single-file 2D Map + Workbench bundle**: **516 KB** (133 KB gzip, `< 5 MB` MCP App limit, zero external CDN)
+- **Single-file 2D Map + Workbench bundle**: **530 KB** (138 KB gzip, `< 5 MB` MCP App limit, zero external CDN)
 
 ## 3. UI Stability Diagnostics &amp; Bombadil Property Specification
 
 - **In-browser 3-phase diagnostic suite** (`kos_engine/web/src/diagnostics.ts`, `await window.__KOS_DIAG__.runFullSuite()`): compares `T0_BEFORE` → `T1_AFTER_ACTION` → `T2_AFTER_VIEWPORT_UPDATE` across pan/drag, deep zoom, wide zoom, search-focus, and reset-viewport — verified **`0 px`** post-update anchor drift, **`0 px`** map shift when opening the floating right inspector drawer, **`0`** overflowing labels, crisp native Canvas2D CJK labels at LoD `T3` (2,500 nodes), and deterministic spiral micro-spread for coincident L1 clusters.
+- **Keyboard & screen-reader path (FEAT-09)**: arrow keys pan, `+` / `-` zoom, `0` / `Home` reset; WAI-ARIA tab roving focus, `aria-pressed` facet/LoD state, dialog semantics and focus restoration for the search popover and node drawer, and an `aria-live` status region; guarded by `tests/test_map_accessibility.py`.
+- **One-command L1 fetch (FEAT-10)**: `kos-engine fetch-l1` verifies `MANIFEST.json` SHA-256 and byte size before replacing a file, preserves the `human_kos_ext/` layout, and is idempotent; guarded by `tests/test_fetch_l1.py`.
 - **Bombadil specification** (`kos_engine/web/bombadil.spec.ts`): type-checked against `@antithesishq/bombadil@0.8.0`. On Linux / macOS / WSL with Chromium:
   ```bash
   bombadil browser test --headless --time-limit 60s --exit-on-violation http://127.0.0.1:8787/map kos_engine/web/bombadil.spec.ts

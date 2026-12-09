@@ -817,6 +817,54 @@ body {
   font-weight: 500;
 }
 
+
+/* FEAT-9: keyboard and screen-reader support */
+.kos-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.kos-skip-link {
+  position: absolute;
+  top: -64px;
+  left: 12px;
+  z-index: var(--kos-z-toast);
+  padding: 8px 14px;
+  border-radius: var(--kos-radius-md, 8px);
+  background: var(--kos-card);
+  color: var(--kos-text-primary);
+  border: 1px solid var(--kos-board);
+  box-shadow: var(--kos-shadow-floating);
+  font-size: var(--kos-text-13);
+  font-weight: 500;
+}
+
+.kos-skip-link:focus {
+  top: 12px;
+}
+
+#sigma-container:focus-visible {
+  outline: 2px solid var(--kos-focus-ring);
+  outline-offset: -2px;
+}
+
+.kos-inner-row[role="button"] {
+  cursor: pointer;
+}
+
+.kos-inner-row[role="button"]:focus-visible {
+  outline: 2px solid var(--kos-focus-ring);
+  outline-offset: 1px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -106,6 +106,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_owui.add_argument("--export", required=True, type=str, help="Path to Open WebUI JSON export file")
     p_owui.add_argument("--commit", action="store_true", help="Actually write to DB III (default is dry-run)")
 
+    p_fetch = sub.add_parser(
+        "fetch-l1",
+        help="Download and SHA-256 verify the public L1 atlas (core + extension packs)",
+    )
+    p_fetch.add_argument(
+        "--dest",
+        type=str,
+        default="human_kos_data",
+        help="Destination directory; the core and human_kos_ext/ layout are created there",
+    )
+    p_fetch.add_argument("--repo", type=str, default="CharlenaK/human-kos", help="GitHub repo hosting the release")
+    p_fetch.add_argument("--tag", type=str, default="v1.0.0", help="Release tag to fetch")
+    p_fetch.add_argument(
+        "--packs",
+        type=str,
+        default="all",
+        help="'all', 'core', or a comma-separated pack id list (e.g. unesco,lcsh)",
+    )
+    p_fetch.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify files already on disk against MANIFEST.json; never download",
+    )
+    p_fetch.add_argument("--force", action="store_true", help="Re-download even when a verified file exists")
+
     sub.add_parser("probe", help="Run quick L1 read-only + DB III health probe")
     return parser
 
@@ -113,6 +138,26 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "fetch-l1":
+        from kos_engine.l1_fetch import L1FetchError, fetch_l1
+
+        try:
+            report = fetch_l1(
+                Path(args.dest),
+                repo=args.repo,
+                tag=args.tag,
+                packs=args.packs,
+                verify_only=args.verify_only,
+                force=args.force,
+                log=lambda message: print(message, file=sys.stderr),
+            )
+        except L1FetchError as exc:
+            print(f"[fetch-l1] {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.ok else 1
+
     cfg = EngineConfig.from_env(
         core_path=args.core,
         ext_dir=args.ext_dir,

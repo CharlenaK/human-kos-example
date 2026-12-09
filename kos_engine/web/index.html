@@ -6,6 +6,7 @@
     <title>Human KOS · 2D 知识世界地图与映射工作台</title>
   </head>
   <body>
+    <a class="kos-skip-link" href="#sigma-container">跳到知识地图</a>
     <div class="kos-app" id="app-root">
       <header class="kos-topbar">
         <div class="kos-topbar-left">
@@ -16,6 +17,7 @@
               id="tab-btn-map"
               role="tab"
               aria-selected="true"
+              aria-controls="view-map"
               data-tab="map"
             >
               2D 知识世界地图
@@ -25,6 +27,7 @@
               id="tab-btn-workbench"
               role="tab"
               aria-selected="false"
+              aria-controls="view-workbench"
               data-tab="workbench"
             >
               映射工作台
@@ -67,28 +70,40 @@
       </div>
 
       <!-- TAB 1: 2D Knowledge World Map (T3.5) -->
-      <main class="kos-view is-active" id="view-map" role="tabpanel">
+      <main class="kos-view is-active" id="view-map" role="tabpanel" aria-labelledby="tab-btn-map">
         <div class="kos-map-stage" id="map-stage">
           <canvas class="kos-voronoi-canvas" id="voronoi-canvas" aria-hidden="true"></canvas>
-          <div class="kos-sigma-container" id="sigma-container"></div>
+          <div
+            class="kos-sigma-container"
+            id="sigma-container"
+            tabindex="0"
+            role="application"
+            aria-label="二维知识世界地图画布"
+            aria-describedby="map-keyboard-help"
+            aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight + - 0 Home"
+          ></div>
+          <p class="kos-sr-only" id="map-keyboard-help">
+            地图画布已获得焦点。使用方向键平移，+ 或 = 放大，- 缩小，0 或 Home 重置视口；按 Tab 可前往分面、LoD 与扩展包控件。
+          </p>
+          <div class="kos-sr-only" id="map-live-status" role="status" aria-live="polite"></div>
           <canvas class="kos-label-canvas" id="label-canvas" aria-hidden="true"></canvas>
 
           <!-- Top-Left Floating HUD: 5 Orthogonal Facets + LoD + Extensions -->
           <section class="kos-hud kos-hud-top-left" aria-label="分面与视口控制">
-            <div class="kos-hud-row" id="facet-filter-bar"></div>
+            <div class="kos-hud-row" id="facet-filter-bar" role="group" aria-label="五维分面筛选"></div>
             <div class="kos-hud-row kos-hud-subrow">
-              <div class="kos-lod-group" id="lod-selector" aria-label="四级 LoD 精度">
+              <div class="kos-lod-group" id="lod-selector" role="group" aria-label="四级 LoD 精度">
                 <span class="kos-label-micro">LoD</span>
-                <button type="button" class="kos-chip-sm" data-lod="0">
+                <button type="button" class="kos-chip-sm" data-lod="0" aria-pressed="false">
                   <span class="kos-lod-pip"></span>T0
                 </button>
-                <button type="button" class="kos-chip-sm is-active" data-lod="1">
+                <button type="button" class="kos-chip-sm is-active" data-lod="1" aria-pressed="true">
                   <span class="kos-lod-pip"></span>T1
                 </button>
-                <button type="button" class="kos-chip-sm" data-lod="2">
+                <button type="button" class="kos-chip-sm" data-lod="2" aria-pressed="false">
                   <span class="kos-lod-pip"></span>T2
                 </button>
-                <button type="button" class="kos-chip-sm" data-lod="3">
+                <button type="button" class="kos-chip-sm" data-lod="3" aria-pressed="false">
                   <span class="kos-lod-pip"></span>T3
                 </button>
               </div>
@@ -117,9 +132,15 @@
           </section>
 
           <!-- Search Results Popover -->
-          <section class="kos-search-popover is-hidden" id="search-popover" aria-label="分面隔离检索结果">
+          <section
+            class="kos-search-popover is-hidden"
+            id="search-popover"
+            role="dialog"
+            aria-modal="false"
+            aria-labelledby="search-popover-title"
+          >
             <div class="kos-popover-header">
-              <span class="kos-card-title">五维分面隔离检索结果</span>
+              <span class="kos-card-title" id="search-popover-title">五维分面隔离检索结果</span>
               <button type="button" class="kos-btn-ghost" id="close-search-popover">关闭</button>
             </div>
             <div class="kos-search-results-body" id="search-results-body"></div>
@@ -127,7 +148,13 @@
         </div>
 
         <!-- Right Node Inspector Drawer -->
-        <aside class="kos-drawer is-hidden" id="node-drawer" aria-label="概念检视抽屉">
+        <aside
+        class="kos-drawer is-hidden"
+        id="node-drawer"
+        role="dialog"
+        aria-modal="false"
+        aria-labelledby="drawer-title"
+      >
           <div class="kos-drawer-header">
             <div>
               <div class="kos-drawer-eyebrow" id="drawer-facet-row"></div>
@@ -151,7 +178,7 @@
       </main>
 
       <!-- TAB 2: L3 Personal Bridge Workbench (T3.7) -->
-      <main class="kos-view" id="view-workbench" role="tabpanel">
+      <main class="kos-view" id="view-workbench" role="tabpanel" aria-labelledby="tab-btn-workbench">
         <div class="kos-workbench-grid">
           <!-- Panel A: /attach Five-Facet Anchor -->
           <section class="kos-card">
