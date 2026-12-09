@@ -1,13 +1,13 @@
-# Open WebUI `v0.13.5` 零 Fork 薄接入套件
+# Open WebUI `v0.14.0` 零 Fork 薄接入套件
 
-本目录提供面向 **Open WebUI `v0.13.5`** 的零源码修改（Zero-Fork）参考接入层，严格遵循 Phase 2 锁定结论（DEC-28 / G-05a=C / G-05b=1）：
+本目录提供面向 **Open WebUI `v0.14.0`** 的零源码修改（Zero-Fork）参考接入层，严格遵循 Phase 2 锁定结论（DEC-28 / G-05a=C / G-05b=1）：
 
 - **0 行 Open WebUI 源码修改**：全部 L2 Adapter Contract、L3 DB III（`personal_bridge.sqlite`）与 2D WebGL 知识世界地图均由独立进程 `kos-engine` 托管；不修改也不重分发 Open WebUI 本体，不触发其 50 用户品牌限制条款。
 - **旁路原生知识库、直连 L1**：不将 84,552 个 KOS 节点导入 Open WebUI 的 Chroma/向量库，避免存储翻倍与图谱边结构丢失。
 
 ## 套件内容
 
-| 文件 | 角色 | 对接 Open WebUI `v0.13.5` 原生扩展位 |
+| 文件 | 角色 | 对接 Open WebUI `v0.14.0` 原生扩展位 |
 | :--- | :--- | :--- |
 | [`functions/kos_auto_attach_action.py`](<functions/kos_auto_attach_action.py>) | **主力零气泡入口**：一键侧车自主五维检索（混合检索 + 层级树下钻）并直接挂载 DB III，以紧凑 `StatusHistory` 状态条呈现，不污染上下文 | 管理员面板 → 函数（Action 按钮） |
 | [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 自主挂载（B1 折叠气泡 + 后续回合自动剥离历史）、`/attach-manual` + `/attach confirm` 手工备用、`/attach gc` 待清理对账 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
@@ -64,7 +64,7 @@
 
 ### `/attach gc` 为什么是「确定性回合」
 
-`/attach gc` 在 `inlet` 里执行，早于模型。实测（DeepSeek-V4.1-Flash + 真 Docker 版 OWUI 0.13.4；2026-12-07 在 0.13.5 上复测通过）表明：**任何提示词都无法让模型承认一个它没有亲手执行的动作**——它会再读一次 `bridge_stats`，看到的是操作后的数字，于是宣布「计数没变，什么也没删」，与插件的可见输出直接冲突；即使把工具全部剥离，它仍以「我无法核实」为由拒认。
+`/attach gc` 在 `inlet` 里执行，早于模型。实测（DeepSeek-V4.1-Flash + 真 Docker 版 OWUI 0.13.4；2026-12-07 在 0.13.5、2026-12-09 在 0.14.0 上复测通过）表明：**任何提示词都无法让模型承认一个它没有亲手执行的动作**——它会再读一次 `bridge_stats`，看到的是操作后的数字，于是宣布「计数没变，什么也没删」，与插件的可见输出直接冲突；即使把工具全部剥离，它仍以「我无法核实」为由拒认。
 
 因此这两条路径被拆成确定性链路：
 
@@ -84,7 +84,7 @@
 
 ### 临时会话的 TTL（`unlisted_session_ttl_days`）
 
-Open WebUI 的临时会话（v0.13.5 的 `temporary:`、旧版的 `local:`）不会出现在 `Chats.get_chat_list_by_user_id()` 里，因此对账时必须按「存活」处理，否则在临时会话里做的每一次 `/attach` 都会被误判成「源会话已删除」（见 `BUG-10`）。代价是这类记录永远不会被差集判删，所以给了它们一条独立的期限：
+Open WebUI 的临时会话（v0.13.5+ 的 `temporary:`、旧版的 `local:`；v0.14.0 新增「保存临时会话」后旧 `temporary:` ID 仍保留至 TTL 到期）不会出现在 `Chats.get_chat_list_by_user_id()` 里，因此对账时必须按「存活」处理，否则在临时会话里做的每一次 `/attach` 都会被误判成「源会话已删除」（见 `BUG-10`）。代价是这类记录永远不会被差集判删，所以给了它们一条独立的期限：
 
 - Filter Valve `unlisted_session_ttl_days`（默认 `30`）：超过该天数没有再次 `/attach` 的临时会话，下一次 `/attach gc scan` 会把它**标记**为待清理；
 - 标记仍然只标记——随后照常 `/attach gc` 查看、`/attach gc confirm …` 删除；

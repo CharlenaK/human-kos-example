@@ -3,7 +3,7 @@ title: Human KOS Auto-Attach Action
 author: Human KOS Phase 3 Reference Adapter
 version: 0.2.0
 license: MIT
-description: Zero-fork Open WebUI v0.13.5 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and compact StatusHistory UI.
+description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and compact StatusHistory UI.
 """
 
 from __future__ import annotations

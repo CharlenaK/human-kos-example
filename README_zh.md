@@ -121,7 +121,7 @@ uv run kos-engine --core <你的路径>/my-kos-data/human_kos_core.sqlite serve 
 
 ## 🔌 接入 Open WebUI（可选）
 
-如果你日常使用 **Open WebUI（`v0.13.5+`）**，可以直接把本仓库的薄接入套件加载进去，获得对话内 `/attach`、内嵌 2D 地图与定时漫游简报——全程**零修改 Open WebUI 源码**。
+如果你日常使用 **Open WebUI（`v0.14.0+`）**，可以直接把本仓库的薄接入套件加载进去，获得对话内 `/attach`、内嵌 2D 地图与定时漫游简报——全程**零修改 Open WebUI 源码**。
 
 四步概览：
 

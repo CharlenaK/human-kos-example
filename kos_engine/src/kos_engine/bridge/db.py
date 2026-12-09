@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS bridge_import_receipts (
 
 # Open WebUI never lists an incognito chat, so a DB III row written by `/attach` inside
 # one can never be condemned by the `/attach gc scan` diff (BUG-10) and would stay in the
-# ledger forever. Those ids age out by TTL instead (IMPR-14): v0.13.5 uses `temporary:`,
+# ledger forever. Those ids age out by TTL instead (IMPR-14): v0.13.5+ uses `temporary:`,
 # earlier versions used `local:`.
 UNLISTED_SESSION_ID_PREFIXES: Tuple[str, ...] = ("temporary:", "local:")
 

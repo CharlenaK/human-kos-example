@@ -17,7 +17,7 @@ We gratefully acknowledge the following design systems, reference architectures,
 
 - **ChatCrystal** — Apache License 2.0 (<https://github.com/nicepkg/ChatCrystal>)
   - Referenced for its Sigma.js v4 + Graphology WebGL graph rendering stack and content-fingerprint idempotent import patterns.
-- **Open WebUI (`v0.13.5`)** — Open WebUI License (<https://github.com/open-webui/open-webui>)
+- **Open WebUI (`v0.14.0`)** — Open WebUI License (<https://github.com/open-webui/open-webui>)
   - Integrated strictly externally via official MCP, MCP Apps (`text/html;profile=mcp-app`, 5 MB sandboxed iframe), Python Filter/Action Functions, and RRULE Automations. **Zero lines** of Open WebUI source code are forked, modified, or redistributed in this repository.
 - **Human KOS Database II (L1)** — MIT + Permissive/Isolated Open Data (<https://github.com/CharlenaK/human-kos>)
   - External read-only knowledge base consumed by `kos-engine`. When optional ShareAlike extension packs (`cn_rel`, `unesco`, `dila`, `edam`, `iscedf`) are attached at runtime, downstream sharing of derived outputs must retain the corresponding `CC BY-SA` attribution notices surfaced by `inspect_license_boundary()`.

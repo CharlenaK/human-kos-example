@@ -3,7 +3,7 @@ title: Human KOS DB III Chat Delete Sync
 author: Human KOS Phase 3 Reference Adapter
 version: 0.1.0
 license: MIT
-description: Zero-fork Open WebUI v0.13.5 Event Function. Listens to chat.deleted / chat.deleted_all on the official event bus and reflects the deletion into DB III (personal_bridge.sqlite) through kos-engine, so the personal ledger stops accumulating records whose source conversation is gone. Never modifies Open WebUI source.
+description: Zero-fork Open WebUI v0.14.0 Event Function. Listens to chat.deleted / chat.deleted_all on the official event bus and reflects the deletion into DB III (personal_bridge.sqlite) through kos-engine, so the personal ledger stops accumulating records whose source conversation is gone. Never modifies Open WebUI source.
 """
 
 from __future__ import annotations

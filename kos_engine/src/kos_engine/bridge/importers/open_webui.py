@@ -1,4 +1,4 @@
-"""Open WebUI v0.13.5 native chat export/API importer (DB I -> DB III)."""
+"""Open WebUI v0.14.0 native chat export/API importer (DB I -> DB III)."""
 
 from __future__ import annotations
 

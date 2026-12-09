@@ -3,7 +3,7 @@ title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
 version: 0.2.0
 license: MIT
-description: Zero-fork Open WebUI v0.13.5 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, deterministic /attach gc, B1 collapsible bubbles, and automatic KOS command history stripping from normal LLM turns.
+description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, deterministic /attach gc, B1 collapsible bubbles, and automatic KOS command history stripping from normal LLM turns.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ _ATTACH_AUTO_RE = re.compile(r"^/attach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL
 _KOS_CMD_PREFIX_RE = re.compile(r"^/attach(?:-manual)?(?:\s|$)", re.IGNORECASE)
 _FACET_ORDER = ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE")
 
-# Open WebUI keeps incognito chats out of the chat list: v0.13.5 uses `temporary:` and
+# Open WebUI keeps incognito chats out of the chat list: v0.13.5+ uses `temporary:` and
 # older versions used `local:`. A /attach done in such a chat therefore writes a DB III
 # row that `Chats.get_chat_list_by_user_id()` can never return, so the `/attach gc scan`
 # diff must not read it as "the source chat was deleted" (BUG-10).
