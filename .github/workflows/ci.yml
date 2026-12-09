@@ -151,17 +151,19 @@ jobs:
 
           targets = [
               ("human_kos_core.sqlite", out_dir / "human_kos_core.sqlite"),
-              ("human_kos_ext/cn_rel.sqlite", ext_dir / "cn_rel.sqlite"),
-              ("human_kos_ext/unesco.sqlite", ext_dir / "unesco.sqlite"),
-              ("human_kos_ext/lcsh.sqlite", ext_dir / "lcsh.sqlite"),
-              ("human_kos_ext/compendium.sqlite", ext_dir / "compendium.sqlite"),
-              ("human_kos_ext/glottolog.sqlite", ext_dir / "glottolog.sqlite"),
+              ("cn_rel.sqlite", ext_dir / "cn_rel.sqlite"),
+              ("unesco.sqlite", ext_dir / "unesco.sqlite"),
+              ("lcsh.sqlite", ext_dir / "lcsh.sqlite"),
+              ("compendium.sqlite", ext_dir / "compendium.sqlite"),
+              ("glottolog.sqlite", ext_dir / "glottolog.sqlite"),
           ]
 
           for name, dest in targets:
               if dest.is_file() and dest.stat().st_size > 0:
                   print(f"[SKIP] {name}")
                   continue
+              # Release asset names are basenames only: human_kos_ext/x.sqlite is
+              # published as x.sqlite, so the URL must not include the layout prefix.
               url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
               print(f"[GET ] {url} -> {dest}")
               req = urllib.request.Request(url, headers={"User-Agent": "human-kos-example-ci/1.0"})
