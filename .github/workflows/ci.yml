@@ -84,7 +84,6 @@ jobs:
     env:
       HUMAN_KOS_REPO: CharlenaK/human-kos
       HUMAN_KOS_TAG: v1.0.0
-      KOS_DATA_DIR: ${{ runner.temp }}/human_kos_l1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -108,11 +107,13 @@ jobs:
         id: l1-cache
         uses: actions/cache@v4
         with:
-          path: ${{ env.KOS_DATA_DIR }}
+          path: ${{ runner.temp }}/human_kos_l1
           key: human-kos-l1-${{ env.HUMAN_KOS_TAG }}-ci-packs-v1
 
       - name: Download L1 public release databases on cache miss
         if: steps.l1-cache.outputs.cache-hit != 'true'
+        env:
+          KOS_DATA_DIR: ${{ runner.temp }}/human_kos_l1
         run: |
           python - <<'PY'
           import os
@@ -151,16 +152,16 @@ jobs:
       - name: Run full pytest suite (engine + Open WebUI adapter contracts)
         working-directory: kos_engine
         env:
-          KOS_CORE_DB: ${{ env.KOS_DATA_DIR }}/human_kos_core.sqlite
-          KOS_EXT_DIR: ${{ env.KOS_DATA_DIR }}/human_kos_ext
+          KOS_CORE_DB: ${{ runner.temp }}/human_kos_l1/human_kos_core.sqlite
+          KOS_EXT_DIR: ${{ runner.temp }}/human_kos_l1/human_kos_ext
           KOS_FTS5_P95_BUDGET_MS: "50"
         run: uv run pytest tests/ ../adapters/open_webui/tests/ -q
 
       - name: Run kos-engine health probe
         working-directory: kos_engine
         env:
-          KOS_CORE_DB: ${{ env.KOS_DATA_DIR }}/human_kos_core.sqlite
-          KOS_EXT_DIR: ${{ env.KOS_DATA_DIR }}/human_kos_ext
+          KOS_CORE_DB: ${{ runner.temp }}/human_kos_l1/human_kos_core.sqlite
+          KOS_EXT_DIR: ${{ runner.temp }}/human_kos_l1/human_kos_ext
         run: |
           uv run kos-engine --core "$KOS_CORE_DB" --ext-dir "$KOS_EXT_DIR" probe | python - <<'PY'
           import json
