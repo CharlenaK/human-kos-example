@@ -64,6 +64,9 @@ Think of **Human KOS** as the shared world map, and **Human KOS Example** as a c
 ### 🗺️ **Explore a Calm 2D Knowledge World Map**
 Zoom and pan across 84,552 bilingual concepts colored by five clear dimensions. Click any concept to read its context, expand its cross-field bridges, or launch a fresh exploration prompt.
 
+### ⌨️ **Navigate Without a Mouse**
+Focus the map and use arrow keys to pan, `+` / `-` to zoom, and `0` / `Home` to reset. Tabs, facet chips, LoD chips, search results, and the node drawer are all reachable by keyboard, and state changes are announced to screen readers.
+
 ### 🧭 **Organize Chats Across Five Dimensions (`/attach`)**
 Use the built-in Workbench tab (or type `/attach` inside Open WebUI) to pick matching concepts across five separate panels — eliminating ambiguous word mix-ups and letting dynamic topic collections emerge automatically.
 
@@ -80,6 +83,16 @@ Includes a safe, preview-first importer for Open WebUI exports and Cherry Studio
 No Docker, no cloud account, and no database server required.
 
 ### Step 1 — Download the Shared Knowledge Atlas
+
+Prefer one command? From `kos_engine/`, fetch and verify everything automatically:
+
+```bash
+uv run kos-engine fetch-l1 --dest ../my-kos-data
+```
+
+It downloads `human_kos_core.sqlite` and every extension pack from the public release, checks each SHA-256 against `MANIFEST.json`, and writes the `human_kos_ext/` layout for you. Narrow it with `--packs unesco,lcsh`, or check an existing folder with `--verify-only`.
+
+Or download manually:
 
 Download **`human_kos_core.sqlite`** (238 MB) from [**Human KOS Releases**](https://github.com/CharlenaK/human-kos/releases/latest).
 
@@ -159,11 +172,9 @@ Please read [**`CONTRIBUTING.md`**](./CONTRIBUTING.md) before opening a Pull Req
 - **`v0.1.0` — Reference implementation** ✅ *Released* (2026-11-23, tag `45d4998`)
   - Standalone `kos-engine`, the self-contained 2D Knowledge World Map, the private `personal_bridge.sqlite` ledger, and the zero-fork Open WebUI kit.
 - **Unreleased on `main`** 🚧 *Queued for `v0.1.1`*
-  - The `D-01`–`D-15` deployment fixes, the `BUG` fixes tracked in the ledger, `FEAT-13`–`FEAT-19` (taxonomy navigation, autonomous `/attach`, session-unrelated adapter), plus CI, changelog, dependency floors, and the performance baseline report (`IMPR-01`, `IMPR-02`, `IMPR-05`, `IMPR-06`, `IMPR-08`, `IMPR-10`, `IMPR-14`). See [`CHANGELOG.md`](./CHANGELOG.md).
+  - The `D-01`–`D-15` deployment fixes, the `BUG` fixes tracked in the ledger, `FEAT-13`–`FEAT-19` (taxonomy navigation, autonomous `/attach`, session-unrelated adapter), plus CI, changelog, dependency floors, the performance baseline report, one-command L1 fetching, and keyboard/screen-reader navigation (`IMPR-01`, `IMPR-02`, `IMPR-05`, `IMPR-06`, `IMPR-08`, `IMPR-10`, `IMPR-14`, `FEAT-09`, `FEAT-10`). See [`CHANGELOG.md`](./CHANGELOG.md).
 - **Planned**
   - `IMPR-03`: cut `v0.1.1` and publish release notes for the fixes above.
-  - `FEAT-10`: one-command download and SHA-256 verification of extension packs.
-  - `FEAT-09`: map accessibility and full keyboard navigation without breaking the `<= 5 MB` single-file bundle.
   - `FEAT-02` / `FEAT-03` / `FEAT-04`: pluggable briefing generator, DSH adapter, and a SiYuan adapter after a licence review.
 
 ---

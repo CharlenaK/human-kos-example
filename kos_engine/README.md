@@ -15,5 +15,7 @@ Independent Python 3.11+ L2 Adapter Contract v1.0 engine, L3 `personal_bridge.sq
 cd kos_engine
 uv sync --extra dev
 uv run pytest -v
+# verified one-command L1 fetch (core + extension packs, SHA-256 checked)
+uv run kos-engine fetch-l1 --dest ../my-kos-data
 uv run kos-engine serve --core ../kos_build/release/human_kos_core.sqlite --port 8787
 ```

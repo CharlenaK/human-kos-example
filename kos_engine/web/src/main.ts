@@ -69,6 +69,19 @@ async function bootstrap(): Promise<void> {
   applyTheme(currentTheme);
 
   const sigmaEl = document.getElementById("sigma-container") as HTMLElement;
+  const liveStatusEl = document.getElementById("map-live-status") as HTMLElement | null;
+  let lastFocusedBeforeDrawer: HTMLElement | null = null;
+  let lastFocusedBeforeSearch: HTMLElement | null = null;
+
+  // FEAT-9: screen-reader announcements for explicit keyboard actions only.
+  // The viewport counter updates on every pan and would be too noisy live.
+  function announce(message: string): void {
+    if (!liveStatusEl) return;
+    liveStatusEl.textContent = "";
+    window.setTimeout(() => {
+      liveStatusEl.textContent = message;
+    }, 30);
+  }
   const voronoiCanvas = document.getElementById("voronoi-canvas") as HTMLCanvasElement;
   const labelCanvas = document.getElementById("label-canvas") as HTMLCanvasElement;
   const counterEl = document.getElementById("viewport-counter") as HTMLElement;
@@ -136,6 +149,7 @@ async function bootstrap(): Promise<void> {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
+      btn.tabIndex = active ? 0 : -1;
     }
     document.getElementById("view-map")?.classList.toggle("is-active", tabName === "map");
     document.getElementById("view-workbench")?.classList.toggle("is-active", tabName === "workbench");
@@ -146,8 +160,23 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  for (const btn of tabButtons) {
-    btn.addEventListener("click", () => activateTab((btn.dataset.tab as "map" | "workbench") || "map"));
+  for (const [index, btn] of tabButtons.entries()) {
+    const tabName = (btn.dataset.tab as "map" | "workbench") || "map";
+    btn.tabIndex = tabName === "map" ? 0 : -1;
+    btn.addEventListener("click", () => activateTab(tabName));
+    // WAI-ARIA tabs: Left/Right move between tabs, Home/End jump to the edges.
+    btn.addEventListener("keydown", (ev) => {
+      let nextIndex: number | null = null;
+      if (ev.key === "ArrowRight") nextIndex = (index + 1) % tabButtons.length;
+      else if (ev.key === "ArrowLeft") nextIndex = (index - 1 + tabButtons.length) % tabButtons.length;
+      else if (ev.key === "Home") nextIndex = 0;
+      else if (ev.key === "End") nextIndex = tabButtons.length - 1;
+      if (nextIndex === null) return;
+      ev.preventDefault();
+      const nextBtn = tabButtons[nextIndex];
+      activateTab((nextBtn.dataset.tab as "map" | "workbench") || "map");
+      nextBtn.focus();
+    });
   }
 
   // Build 5 Orthogonal Facet Filter Chips
@@ -158,6 +187,8 @@ async function bootstrap(): Promise<void> {
     chip.type = "button";
     chip.className = "kos-facet-chip is-active";
     chip.innerHTML = `<span class="kos-swatch" data-facet="${facet}"></span><span>${facet}</span>`;
+    chip.setAttribute("aria-pressed", "true");
+    chip.setAttribute("aria-label", `筛选分面 ${FACET_LABELS[facet]}`);
     chip.addEventListener("click", () => {
       if (activeFacets.has(facet)) {
         activeFacets.delete(facet);
@@ -166,6 +197,7 @@ async function bootstrap(): Promise<void> {
         activeFacets.add(facet);
         chip.classList.add("is-active");
       }
+      chip.setAttribute("aria-pressed", String(activeFacets.has(facet)));
       map.setFacets(activeFacets);
     });
     facetBar.appendChild(chip);
@@ -174,9 +206,14 @@ async function bootstrap(): Promise<void> {
   // LoD selector
   const lodBtns = Array.from(document.querySelectorAll<HTMLButtonElement>("#lod-selector [data-lod]"));
   for (const btn of lodBtns) {
+    btn.setAttribute("aria-pressed", btn.classList.contains("is-active") ? "true" : "false");
     btn.addEventListener("click", () => {
-      for (const b of lodBtns) b.classList.remove("is-active");
+      for (const b of lodBtns) {
+        b.classList.remove("is-active");
+        b.setAttribute("aria-pressed", "false");
+      }
       btn.classList.add("is-active");
+      btn.setAttribute("aria-pressed", "true");
       map.setZoomTier(Number(btn.dataset.lod || "1"));
     });
   }
@@ -185,7 +222,53 @@ async function bootstrap(): Promise<void> {
     map.setShowVoronoi((ev.target as HTMLInputElement).checked);
   });
 
-  document.getElementById("btn-reset-camera")?.addEventListener("click", () => map.resetCamera());
+  document.getElementById("btn-reset-camera")?.addEventListener("click", () => {
+    map.resetCamera();
+    announce("视口已重置");
+  });
+
+  // FEAT-9: keyboard map navigation. The sigma container is the focus target, so
+  // arrow keys pan the camera, +/- zoom, and 0/Home reset the viewport.
+  const mapKeys = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "+", "=", "-", "_", "0", "Home"]);
+  sigmaEl.addEventListener("keydown", (ev) => {
+    if (!mapKeys.has(ev.key)) return;
+    ev.preventDefault();
+    const step = ev.shiftKey ? 0.2 : 0.08;
+    switch (ev.key) {
+      case "ArrowLeft":
+        map.panBy(-step, 0);
+        announce("地图向左平移");
+        break;
+      case "ArrowRight":
+        map.panBy(step, 0);
+        announce("地图向右平移");
+        break;
+      case "ArrowUp":
+        map.panBy(0, -step);
+        announce("地图向上平移");
+        break;
+      case "ArrowDown":
+        map.panBy(0, step);
+        announce("地图向下平移");
+        break;
+      case "+":
+      case "=":
+        map.zoomBy(0.8);
+        announce("地图放大");
+        break;
+      case "-":
+      case "_":
+        map.zoomBy(1.25);
+        announce("地图缩小");
+        break;
+      case "0":
+      case "Home":
+        map.resetCamera();
+        announce("视口已重置");
+        break;
+    }
+  });
+  sigmaEl.addEventListener("pointerdown", () => sigmaEl.focus({ preventScroll: true }));
 
   // On-demand extension mount/unmount chips.
   // The list comes from the running engine (`/v1/meta`), so every pack under
@@ -296,9 +379,7 @@ async function bootstrap(): Promise<void> {
   const searchPopover = document.getElementById("search-popover") as HTMLElement;
   const searchBody = document.getElementById("search-results-body") as HTMLElement;
 
-  document.getElementById("close-search-popover")?.addEventListener("click", () => {
-    searchPopover.classList.add("is-hidden");
-  });
+  document.getElementById("close-search-popover")?.addEventListener("click", () => closeSearchPopover());
 
   searchForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -326,8 +407,17 @@ async function bootstrap(): Promise<void> {
               <span class="kos-code-id">${escapeHtml(c.node_id)} · ${escapeHtml(c.license_spdx)}</span>
             </div>
           `;
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
+          row.setAttribute("aria-label", `${lbl}，${c.breadcrumb_path}`);
+          row.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              row.click();
+            }
+          });
           row.addEventListener("click", () => {
-            searchPopover.classList.add("is-hidden");
+            closeSearchPopover();
             map.focusNode({
               node_id: c.node_id,
               map_x: c.map_x,
@@ -344,7 +434,11 @@ async function bootstrap(): Promise<void> {
       if (!searchBody.hasChildNodes()) {
         searchBody.innerHTML = `<div class="kos-row-meta">五个正交分面均未检索到匹配概念。</div>`;
       }
+      if (searchPopover.classList.contains("is-hidden") && document.activeElement instanceof HTMLElement) {
+        lastFocusedBeforeSearch = document.activeElement;
+      }
       searchPopover.classList.remove("is-hidden");
+      searchBody.querySelector<HTMLElement>('[role="button"]')?.focus();
     } catch (err) {
       showToast(`检索失败：${String(err)}`);
     }
@@ -352,6 +446,10 @@ async function bootstrap(): Promise<void> {
 
   // Node Inspector Drawer
   async function openInspector(nodeId: string): Promise<void> {
+    const wasHidden = drawerEl.classList.contains("is-hidden");
+    if (wasHidden && document.activeElement instanceof HTMLElement) {
+      lastFocusedBeforeDrawer = document.activeElement;
+    }
     // The 2-hop overlay always describes the node in the drawer; moving to another node
     // retires the previous one instead of leaving two highlights on the map.
     if (traversalNodeId !== null && traversalNodeId !== nodeId) {
@@ -360,6 +458,9 @@ async function bootstrap(): Promise<void> {
     }
     selectedNodeId = nodeId;
     drawerEl.classList.remove("is-hidden");
+    if (wasHidden) {
+      document.getElementById("close-drawer-btn")?.focus();
+    }
     drawerTitle.textContent = "加载概念详情…";
     drawerSubtitle.textContent = nodeId;
     drawerBody.innerHTML = "";
@@ -432,6 +533,14 @@ async function bootstrap(): Promise<void> {
       });
 
       for (const el of Array.from(drawerBody.querySelectorAll<HTMLElement>("[data-jump-node]"))) {
+        el.tabIndex = 0;
+        el.setAttribute("role", "button");
+        el.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            el.click();
+          }
+        });
         el.addEventListener("click", () => {
           const targetId = el.dataset.jumpNode;
           if (targetId) void openInspector(targetId);
@@ -442,15 +551,27 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  document.getElementById("close-drawer-btn")?.addEventListener("click", () => {
+  function closeDrawer(): void {
+    if (drawerEl.classList.contains("is-hidden")) return;
     drawerEl.classList.add("is-hidden");
-  });
+    if (lastFocusedBeforeDrawer?.isConnected) lastFocusedBeforeDrawer.focus();
+  }
+
+  function closeSearchPopover(): void {
+    if (searchPopover.classList.contains("is-hidden")) return;
+    searchPopover.classList.add("is-hidden");
+    if (lastFocusedBeforeSearch?.isConnected) lastFocusedBeforeSearch.focus();
+  }
+
+  document.getElementById("close-drawer-btn")?.addEventListener("click", () => closeDrawer());
 
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
-      drawerEl.classList.add("is-hidden");
-      searchPopover.classList.add("is-hidden");
+    if (ev.key !== "Escape") return;
+    if (!searchPopover.classList.contains("is-hidden")) {
+      closeSearchPopover();
+      return;
     }
+    closeDrawer();
   });
 
   // 2-hop expansion is a toggle: the same button cancels it, and expanding a second node
