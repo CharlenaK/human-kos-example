@@ -1,0 +1,247 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-and-guards:
+    name: Design Guard, Map Build & Artifact Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: kos_engine/web/pnpm-lock.yaml
+
+      - name: Ensure no SQLite binaries or local state are tracked in Git
+        run: |
+          tracked="$(git ls-files '*.sqlite' '*.sqlite-wal' '*.sqlite-shm' '.kos_local/**')"
+          if [ -n "$tracked" ]; then
+            echo "::error::Personal or L1 SQLite artifacts must not be committed to Git:"
+            echo "$tracked"
+            exit 1
+          fi
+
+      - name: Run design system token guard (tokens.dtcg.json & tokens.css)
+        run: python docs/design-rules/tokens_guard.py --check
+
+      - name: Install frontend dependencies & build single-file map bundle
+        working-directory: kos_engine/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Assert single-file map bundle size (< 5 MB) & zero external CDN links
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          bundle = Path("kos_engine/src/kos_engine/static/map/index.html")
+          assert bundle.is_file(), "Built map bundle missing"
+          raw = bundle.read_bytes()
+          limit = 5 * 1024 * 1024
+          assert len(raw) < limit, f"Map bundle exceeds 5 MB limit: {len(raw)} bytes"
+          html = raw.decode("utf-8")
+          cdn_refs = re.findall(r'<(?:script|link)\b[^>]*(?:src|href)=["\']https?://', html, re.IGNORECASE)
+          assert not cdn_refs, f"External CDN reference found in map bundle: {cdn_refs}"
+          print(f"[OK] static/map/index.html size = {len(raw) / 1024:.2f} KiB (< 5 MiB), zero external CDN refs.")
+          PY
+
+      - name: Verify committed static/map/index.html is in sync with web/src (IMPR-05)
+        run: |
+          if ! git diff --ignore-cr-at-eol --exit-code -- kos_engine/src/kos_engine/static/map/index.html; then
+            echo "::error::kos_engine/src/kos_engine/static/map/index.html is out of sync with kos_engine/web/src/."
+            echo "Rebuild locally with: cd kos_engine/web && pnpm build"
+            exit 1
+          fi
+          echo "[OK] static/map/index.html matches fresh pnpm build."
+
+  backend-and-contracts:
+    name: Backend, Adapter Contracts & Engine Probe
+    runs-on: ubuntu-latest
+    env:
+      HUMAN_KOS_REPO: CharlenaK/human-kos
+      HUMAN_KOS_TAG: v1.0.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: kos_engine/uv.lock
+
+      - name: Sync kos-engine dependencies
+        working-directory: kos_engine
+        run: uv sync --extra dev --frozen
+
+      - name: Fetch L1 release MANIFEST.json (always fresh, needed by sha256 checks)
+        env:
+          KOS_DATA_DIR: ${{ runner.temp }}/human_kos_l1
+        run: |
+          python - <<'PY'
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          repo = os.environ["HUMAN_KOS_REPO"]
+          tag = os.environ["HUMAN_KOS_TAG"]
+          out_dir = Path(os.environ["KOS_DATA_DIR"])
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          url = f"https://github.com/{repo}/releases/download/{tag}/MANIFEST.json"
+          req = urllib.request.Request(url, headers={"User-Agent": "human-kos-example-ci/1.0"})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              payload = resp.read()
+          (out_dir / "MANIFEST.json").write_bytes(payload)
+          print(f"[OK  ] MANIFEST.json ({len(payload)} bytes) <- {url}")
+          PY
+
+      - name: Cache L1 public release databases (core + test extension packs)
+        id: l1-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/human_kos_l1
+          key: human-kos-l1-${{ env.HUMAN_KOS_TAG }}-ci-packs-v2
+
+      - name: Download L1 public release databases on cache miss
+        if: steps.l1-cache.outputs.cache-hit != 'true'
+        env:
+          KOS_DATA_DIR: ${{ runner.temp }}/human_kos_l1
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          import urllib.request
+          from pathlib import Path
+
+          repo = os.environ["HUMAN_KOS_REPO"]
+          tag = os.environ["HUMAN_KOS_TAG"]
+          out_dir = Path(os.environ["KOS_DATA_DIR"])
+          ext_dir = out_dir / "human_kos_ext"
+          ext_dir.mkdir(parents=True, exist_ok=True)
+
+          targets = [
+              ("human_kos_core.sqlite", out_dir / "human_kos_core.sqlite"),
+              ("cn_rel.sqlite", ext_dir / "cn_rel.sqlite"),
+              ("unesco.sqlite", ext_dir / "unesco.sqlite"),
+              ("lcsh.sqlite", ext_dir / "lcsh.sqlite"),
+              ("compendium.sqlite", ext_dir / "compendium.sqlite"),
+              ("glottolog.sqlite", ext_dir / "glottolog.sqlite"),
+          ]
+
+          for name, dest in targets:
+              if dest.is_file() and dest.stat().st_size > 0:
+                  print(f"[SKIP] {name}")
+                  continue
+              # Release asset names are basenames only: human_kos_ext/x.sqlite is
+              # published as x.sqlite, so the URL must not include the layout prefix.
+              url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+              print(f"[GET ] {url} -> {dest}")
+              req = urllib.request.Request(url, headers={"User-Agent": "human-kos-example-ci/1.0"})
+              part = dest.with_suffix(dest.suffix + ".part")
+              with urllib.request.urlopen(req, timeout=300) as resp, part.open("wb") as f:
+                  shutil.copyfileobj(resp, f, length=1024 * 1024)
+              os.replace(part, dest)
+          PY
+
+      - name: Verify L1 assets against MANIFEST.json SHA-256
+        env:
+          KOS_DATA_DIR: ${{ runner.temp }}/human_kos_l1
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          out_dir = Path(os.environ["KOS_DATA_DIR"])
+          expected = {
+              item["path"]: item["sha256"].lower()
+              for item in json.loads((out_dir / "MANIFEST.json").read_text(encoding="utf-8"))["files"]
+              if item.get("sha256")
+          }
+
+          targets = [
+              "human_kos_core.sqlite",
+              "human_kos_ext/cn_rel.sqlite",
+              "human_kos_ext/unesco.sqlite",
+              "human_kos_ext/lcsh.sqlite",
+              "human_kos_ext/compendium.sqlite",
+              "human_kos_ext/glottolog.sqlite",
+          ]
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          for rel in targets:
+              path = out_dir / rel
+              assert path.is_file(), f"Missing L1 asset: {path}"
+              digest = sha256_file(path)
+              want = expected.get(rel)
+              assert want is not None, f"{rel} is not listed in MANIFEST.json"
+              assert digest == want, f"SHA-256 mismatch for {rel}: {digest} != {want}"
+              print(f"[OK  ] {rel} sha256={digest}")
+          PY
+
+      - name: Run full pytest suite (engine + Open WebUI adapter contracts)
+        working-directory: kos_engine
+        env:
+          KOS_CORE_DB: ${{ runner.temp }}/human_kos_l1/human_kos_core.sqlite
+          KOS_EXT_DIR: ${{ runner.temp }}/human_kos_l1/human_kos_ext
+          KOS_FTS5_P95_BUDGET_MS: "50"
+        run: uv run pytest tests/ ../adapters/open_webui/tests/ -q
+
+      - name: Run kos-engine health probe
+        working-directory: kos_engine
+        env:
+          KOS_CORE_DB: ${{ runner.temp }}/human_kos_l1/human_kos_core.sqlite
+          KOS_EXT_DIR: ${{ runner.temp }}/human_kos_l1/human_kos_ext
+          KOS_PROBE_JSON: ${{ runner.temp }}/kos_probe.json
+        run: |
+          # `python - <<'PY'` takes its script from the heredoc, so it cannot read the
+          # probe output from a pipe; write the JSON to a file and assert on that.
+          uv run kos-engine --core "$KOS_CORE_DB" --ext-dir "$KOS_EXT_DIR" probe > "$KOS_PROBE_JSON"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = json.loads(Path(os.environ["KOS_PROBE_JSON"]).read_text(encoding="utf-8"))
+          print(json.dumps(payload, ensure_ascii=False, indent=2))
+          assert payload.get("ok") is True, payload
+          assert payload.get("schema_version") == "1.0.0", payload
+          assert payload.get("core_nodes") == 84552, payload
+          PY
