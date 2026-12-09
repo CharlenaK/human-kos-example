@@ -1,7 +1,7 @@
-"""Offline contract verification tests for the Open WebUI v0.13.4/v0.13.5 zero-fork thin adapter kit (P3-A7).
+"""Offline contract verification tests for the Open WebUI v0.13.4–v0.14.0 zero-fork thin adapter kit (P3-A7).
 
 Validates directly against Open WebUI v0.13.4 specifications (re-checked against
-v0.13.5 on 2026-12-07) inspected in
+v0.13.5 on 2026-12-07 and v0.14.0 on 2026-12-09) inspected in
 `Client Reference/Open WebUI/repo/backend/open_webui/utils/mcp/apps.py`,
 `functions.py`, and `routers/automations.py` without modifying Open WebUI source.
 """
@@ -47,7 +47,7 @@ L1_CORE = Path(
 L1_EXT_DIR = Path(os.environ.get("KOS_EXT_DIR") or (L1_CORE.parent / "human_kos_ext"))
 
 # Exact domain regex copied from Open WebUI v0.13.4 backend/open_webui/utils/mcp/apps.py
-# (that file is byte-identical in v0.13.5, verified 2026-12-07)
+# (that file is byte-identical in v0.13.5 and v0.14.0, verified 2026-12-09)
 _OWUI_APP_CSP_DOMAIN_RE = re.compile(
     r"(?:https?|wss?)://(?:\*\.)?(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]{1,5})?"
 )
@@ -167,7 +167,7 @@ async def test_chat_delete_event_then_attach_gc(tmp_path: Path) -> None:
     """Event Function (chat.deleted) + deterministic /attach gc against the live ASGI app.
 
     Mirrors Open WebUI `events.py::dispatch_event_functions()` (the handler receives the
-    event dict plus `__event_name__`; byte-identical in v0.13.4 and v0.13.5) and the
+    event dict plus `__event_name__`; byte-identical in v0.13.4–v0.14.0) and the
     `chat.deleted` publish site in `routers/chats.py` (published after commit).
     """
     ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
@@ -545,7 +545,7 @@ async def test_attach_gc_scan_ages_out_unlisted_sessions(tmp_path: Path) -> None
 async def test_attach_gc_scan_spares_incognito_sessions(tmp_path: Path) -> None:
     """An incognito chat is alive but unlistable, so the scan must not condemn it.
 
-    Open WebUI keeps temporary chats under `temporary:` (v0.13.5) and used `local:`
+    Open WebUI keeps temporary chats under `temporary:` (v0.13.5+) and used `local:`
     before that; `Chats.get_chat_list_by_user_id()` never returns them, so a diff on
     that list alone marked every `/attach` done in such a chat as a lost session
     (BUG-10). The scan unions DB III's unlistable ids into the live side instead.

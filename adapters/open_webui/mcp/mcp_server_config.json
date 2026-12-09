@@ -1,5 +1,5 @@
 {
-  "description": "Open WebUI v0.13.5 外部工具服务器（MCP 流式 HTTP）配置对照表。Open WebUI 不直接导入本文件，请按下面字段在「管理员面板 → 设置 → 扩展功能 → 外部工具服务器 → 添加连接」中逐项填写。",
+  "description": "Open WebUI v0.14.0 外部工具服务器（MCP 流式 HTTP）配置对照表。Open WebUI 不直接导入本文件，请按下面字段在「管理员面板 → 设置 → 扩展功能 → 外部工具服务器 → 添加连接」中逐项填写。",
   "servers": [
     {
       "id": "kos-engine",
@@ -46,7 +46,7 @@
       "enabled": false,
       "owui_supported": false,
       "notes": [
-        "Open WebUI v0.13.5 的「外部工具服务器」只支持 OpenAPI 与 MCP 流式 HTTP 两种类型，没有 stdio 入口。",
+        "Open WebUI v0.14.0 的「外部工具服务器」只支持 OpenAPI 与 MCP 流式 HTTP 两种类型，没有 stdio 入口。",
         "本条目用于 Claude Desktop / Cursor 等支持 command+args 的客户端；在 Open WebUI 里请使用上面的 streamable_http 条目。"
       ]
     }

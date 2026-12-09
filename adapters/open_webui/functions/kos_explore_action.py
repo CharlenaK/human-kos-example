@@ -3,7 +3,7 @@ title: Human KOS Topological Explore Action
 author: Human KOS Phase 3 Reference Adapter
 version: 0.1.0
 license: MIT
-description: Zero-fork Open WebUI v0.13.5 Action Function that runs 5-facet grounding and bounded 2-hop edge traversal via kos-engine and emits a structured exploration card linking to the 2D Knowledge World Map.
+description: Zero-fork Open WebUI v0.14.0 Action Function that runs 5-facet grounding and bounded 2-hop edge traversal via kos-engine and emits a structured exploration card linking to the 2D Knowledge World Map.
 """
 
 from __future__ import annotations

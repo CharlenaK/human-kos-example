@@ -1,6 +1,6 @@
 # 把 Human KOS 接进 Open WebUI（零改源码图文指南）
 
-> 适用：Open WebUI `v0.13.5` 及以上（`v0.13.4` 亦兼容，见 `Maintenance_Backlog.md` §5.2 的 2026-12-07 复测结论）；`kos-engine` 可以在本机跑，也可以在 Docker 里跑。
+> 适用：Open WebUI `v0.14.0` 及以上（`v0.13.4` / `v0.13.5` 亦兼容，见 `Maintenance_Backlog.md` §5.2 的复测结论）；`kos-engine` 可以在本机跑，也可以在 Docker 里跑。
 > 目标：装完之后，你在聊天框里输入 `/attach 某个话题`，就能拿到五个维度的知识锚点；点消息上的按钮，就能看 2D 知识地图。
 
 ---
@@ -300,7 +300,7 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 4. **模型** 选第 3.3 步里那个挂了工具的模型（例如 `KOS (MCP)`）；
 5. 保存。
 
-> 自动化弹窗里没有「选工具」这一项，工具是跟着模型走的——所以第 3.3 步不能跳。
+> `Prompt` 型自动化弹窗里没有「选工具」这一项，工具是跟着模型走的——所以第 3.3 步不能跳。Open WebUI `v0.14.0+` 还新增了 `Code` 型可编程自动化（`data` 形态已重构为 `{triggers, action}`），允许用 Python 先调用已批准工具检查变化，仅在有新信号时再触发模型总结。
 
 ---
 
@@ -342,3 +342,34 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 1. **L1 只读**：`kos-engine` 用只读方式打开核心库与扩展包，不会、也不能修改它们。
 2. **DB III 独立**：你的会话映射写在 `.kos_local/personal_bridge.sqlite`（可用 `--bridge-db` 改路径），不进仓库、不上传。
 3. **许可要保留**：`CC BY-SA`（如 `unesco`、`cn_rel`、`dila`）的节点被用在对外产物里时，应保留署名并以相同方式共享；地图 HUD 的「CC BY-SA」行常驻列出当前已挂载的这些扩展包。
+
+---
+
+## 10. Open WebUI 升级与回滚注意（数据库迁移）
+
+Open WebUI 跨版本升级时会执行 Alembic 数据库迁移，**不能只靠「删容器、换旧镜像、挂原数据卷」直接回滚**：
+
+- **`v0.13.4 → v0.13.5`**：迁移 `5e7a2c9d4b13` 将历史消息迁入 `chat_message` 表并清空 `chat.chat` 中的 `history` JSON。直接换回 `v0.13.4` 镜像会看到空会话。
+- **`v0.13.5 → v0.14.0`**：一次执行 9 个迁移（终点 `3b7e1c9a5f20`），其中 `3b7e1c9a5f20_hash_api_keys.py` 对 API Key 做不可逆单向哈希（`downgrade()` 为空操作），`68fed817af47_automation_triggers_and_actions.py` 降级时会删除 `code` 型自动化。
+
+因此升级前**必须先备份整个 `open-webui` 数据卷**，需要回退时按以下两条路径之一操作：
+
+1. **路径 A（推荐，适用 `0.14.0 → 0.13.5` 与 `0.13.5 → 0.13.4`）——还原升级前的数据卷备份**：
+   ```bash
+   # 1) 升级前先打卷备份（示例命令）
+   docker run --rm -v open-webui:/data -v "<backup_dir>:/backup" alpine \
+     tar czf /backup/open-webui-data-YYYYMMDD.tar.gz -C /data .
+
+   # 2) 回滚时先停删新容器、清空并还原卷，再用旧镜像启动
+   docker stop open-webui && docker rm open-webui
+   docker run --rm -v open-webui:/data -v "<backup_dir>:/backup" alpine \
+     sh -c "rm -rf /data/* && tar xzf /backup/open-webui-data-YYYYMMDD.tar.gz -C /data"
+   docker run -d --name open-webui ... ghcr.io/open-webui/open-webui:<rollback-tag>
+   ```
+2. **路径 B（仅适用未启用 API Key 且无 `code` 型自动化，需把消息回填到 `chat.chat` 的场景）——显式执行 Alembic 降级后再换旧镜像**：
+   ```bash
+   # 仍在当前高版本容器内执行（或对 webui.db 副本先行验证）：
+   docker exec -w /app/backend/open_webui open-webui \
+     alembic -c /app/backend/open_webui/alembic.ini downgrade 9f6c2a8d1b43
+   ```
+   降级到 `9f6c2a8d1b43` 会把 `chat_message` 中的消息回填到 `chat.chat.history`（`v0.13.4` 可读），但**无法还原已被 `3b7e1c9a5f20` 哈希过的 API Key**，且会移除 `v0.14.0` 的 `code` 型自动化；若部署依赖 API Key 或 `code` 型自动化，请始终使用路径 A。
