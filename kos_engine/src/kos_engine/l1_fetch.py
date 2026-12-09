@@ -150,6 +150,7 @@ def parse_manifest(payload: Any) -> List[L1Asset]:
 
 def select_assets(assets: Sequence[L1Asset], packs: str = "all") -> List[L1Asset]:
     """Return the core asset plus the requested extension packs."""
+    packs = (packs or "all").strip()
     core = [a for a in assets if a.is_core]
     if not core:
         raise ManifestError(f"manifest does not list {CORE_PATH}")
