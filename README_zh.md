@@ -21,6 +21,7 @@
   <a href="#-%E4%B8%89%E5%88%86%E9%92%9F%E4%B8%8A%E6%89%8B">三分钟上手</a> |
   <a href="#-%E4%BD%A0%E5%8F%AF%E4%BB%A5%E7%94%A8%E5%AE%83%E5%81%9A%E4%BB%80%E4%B9%88">核心体验</a> |
   <a href="#-%E6%8A%80%E6%9C%AF%E6%96%87%E6%A1%A3">技术文档</a> |
+  <a href="#-%E8%B7%AF%E7%BA%BF%E5%9B%BE">路线图</a> |
   <a href="./CONTRIBUTING.md">如何贡献</a> |
   <a href="./LICENSE/">许可与致谢</a>
 </h4>
@@ -37,6 +38,7 @@
 - 🚀 [三分钟上手（免 Docker）](#-三分钟上手免-docker)
 - 🔌 [接入 Open WebUI（可选）](#-接入-open-webui可选)
 - 📚 [技术文档](#-技术文档)
+- 📜 [路线图](#-路线图)
 - 🤝 [如何参与贡献](#-如何参与贡献)
 - ⚖️ [许可协议与致谢](#%EF%B8%8F-许可协议与致谢)
 
@@ -156,6 +158,20 @@ uv run kos-engine --core <你的路径>/my-kos-data/human_kos_core.sqlite serve 
 1. **守住三库边界**：共享知识图谱保持只读，不把个人聊天记录或 `.sqlite` 大文件提交到代码仓。
 2. **遵守设计规范**：修改界面样式时仅编辑 [`docs/design-rules/tokens.dtcg.json`](./docs/design-rules/tokens.dtcg.json)，并运行 `python docs/design-rules/tokens_guard.py --check` 确认零违规。
 3. **提交前跑测试**：在 `kos_engine/` 目录下执行 `uv run pytest tests/ ../adapters/open_webui/tests/` 确保全绿。
+
+---
+
+## 📜 路线图
+
+- **`v0.1.0` — 参考实现** ✅ *已发布*（2026-11-23，标签 `45d4998`）
+  - 独立 `kos-engine`、自包含 2D 知识世界地图、本地私有 `personal_bridge.sqlite` 账本与 Open WebUI 零改源码套件。
+- **`main` 上待发版** 🚧 *随 `v0.1.1` 发布*
+  - `D-01`～`D-15` 部署修复、台账内各 `BUG` 修复、`FEAT-13`～`FEAT-19`（树形检索、自主 `/attach`、会话无关适配器），以及 CI、`CHANGELOG`、依赖下限与性能基线报告（`IMPR-01`／`02`／`05`／`06`／`08`／`10`／`14`）。详见 [`CHANGELOG.md`](./CHANGELOG.md)。
+- **计划中**
+  - `IMPR-03`：发布 `v0.1.1` 并写出上述修复的发版说明。
+  - `FEAT-10`：扩展包一条命令下载与 SHA-256 校验。
+  - `FEAT-09`：地图可访问性与完整键盘导航，且单文件产物仍 `<= 5 MB`。
+  - `FEAT-02`／`FEAT-03`／`FEAT-04`：可替换简报生成器、DSH 适配器、许可评估后的思源笔记适配器。
 
 ---
 
