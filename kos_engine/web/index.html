@@ -33,6 +33,16 @@
               映射工作台
             </button>
           </nav>
+          <button
+            type="button"
+            class="kos-btn kos-btn-secondary"
+            id="hud-toggle-btn"
+            aria-expanded="true"
+            aria-controls="facet-hud"
+            title="显示或隐藏分面与视口控制面板"
+          >
+            收起面板
+          </button>
         </div>
 
         <form class="kos-search-form" id="global-search-form" role="search">
@@ -51,6 +61,16 @@
         </form>
 
         <div class="kos-topbar-right">
+          <button
+            type="button"
+            class="kos-btn kos-btn-secondary"
+            id="core-rebind-btn"
+            aria-haspopup="dialog"
+            aria-controls="core-rebind-popover"
+            title="重新绑定 human_kos_core.sqlite（运行时切换 L1 核心库）"
+          >
+            核心库…
+          </button>
           <span class="kos-meta-pill" id="meta-badge">L1 v1.0.0</span>
           <button
             type="button"
@@ -83,13 +103,13 @@
             aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight + - 0 Home"
           ></div>
           <p class="kos-sr-only" id="map-keyboard-help">
-            地图画布已获得焦点。使用方向键平移，+ 或 = 放大，- 缩小，0 或 Home 重置视口；按 Tab 可前往分面、LoD 与扩展包控件。
+            地图画布已获得焦点。使用方向键平移，+ 或 = 放大，- 缩小，0 或 Home 重置视口；按 Tab 可前往分面、LoD 与扩展包控件；顶部「收起面板 / 展开面板」按钮可隐藏或显示这些控件。
           </p>
           <div class="kos-sr-only" id="map-live-status" role="status" aria-live="polite"></div>
           <canvas class="kos-label-canvas" id="label-canvas" aria-hidden="true"></canvas>
 
           <!-- Top-Left Floating HUD: 5 Orthogonal Facets + LoD + Extensions -->
-          <section class="kos-hud kos-hud-top-left" aria-label="分面与视口控制">
+          <section class="kos-hud kos-hud-top-left" id="facet-hud" aria-label="分面与视口控制">
             <div class="kos-hud-row" id="facet-filter-bar" role="group" aria-label="五维分面筛选"></div>
             <div class="kos-hud-row kos-hud-subrow">
               <div class="kos-lod-group" id="lod-selector" role="group" aria-label="四级 LoD 精度">
@@ -114,7 +134,7 @@
               <span class="kos-label-micro" id="viewport-counter">视口加载中…</span>
             </div>
             <div class="kos-hud-row kos-hud-subrow" id="ext-pack-bar">
-              <span class="kos-label-micro">按需挂载</span>
+              <span class="kos-label-micro" id="ext-mount-label">按需挂载</span>
               <button type="button" class="kos-chip-sm" id="btn-reset-camera">重置视口</button>
             </div>
             <!-- Standing ShareAlike mount notice: always rendered, content always
@@ -144,6 +164,51 @@
               <button type="button" class="kos-btn-ghost" id="close-search-popover">关闭</button>
             </div>
             <div class="kos-search-results-body" id="search-results-body"></div>
+          </section>
+
+          <!-- L1 Core Rebind Popover: point the running engine at another human_kos_core.sqlite -->
+          <section
+            class="kos-search-popover kos-core-popover is-hidden"
+            id="core-rebind-popover"
+            role="dialog"
+            aria-modal="false"
+            aria-labelledby="core-rebind-title"
+          >
+            <div class="kos-popover-header">
+              <span class="kos-card-title" id="core-rebind-title">绑定 L1 核心库</span>
+              <button type="button" class="kos-btn-ghost" id="close-core-rebind-popover">关闭</button>
+            </div>
+            <div class="kos-search-results-body">
+              <div class="kos-row-meta">
+                当前核心库：<span class="kos-code-id" id="core-current-path">加载中…</span>
+              </div>
+              <label class="kos-label-micro" for="core-path-input">新核心库路径（human_kos_core.sqlite）</label>
+              <input
+                type="text"
+                id="core-path-input"
+                class="kos-input-pill"
+                placeholder="绝对路径，例如 G:\AIGC\AgentCode\Transition\kos_build\release\human_kos_core.sqlite"
+                spellcheck="false"
+              />
+              <label class="kos-label-micro" for="core-ext-input">扩展包目录（可选，留空取同级 human_kos_ext/）</label>
+              <input
+                type="text"
+                id="core-ext-input"
+                class="kos-input-pill"
+                placeholder="留空则自动使用核心库同级的 human_kos_ext/"
+                spellcheck="false"
+              />
+              <label class="kos-toggle-inline">
+                <input type="checkbox" id="core-allow-local-only" />
+                <span>允许 local_only 来源（显式授权，默认拒绝）</span>
+              </label>
+              <div class="kos-row-meta" id="core-rebind-error" role="alert"></div>
+              <div class="kos-hud-row">
+                <button type="button" class="kos-btn kos-btn-primary" id="apply-core-rebind">
+                  绑定并重新加载
+                </button>
+              </div>
+            </div>
           </section>
         </div>
 

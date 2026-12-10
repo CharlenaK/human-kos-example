@@ -90,6 +90,13 @@ class KosMetaManifest(BaseModel):
     built_at: Optional[str] = None
     packed_at: Optional[str] = None
     core_node_count: int = 0
+    # Concept nodes reachable through the current mount set: core + every attached
+    # *standard* pack. `core_node_count` deliberately stays core-only (it is the handshake
+    # for one file); the map badge must not keep reporting 84,552 after 10 packs are mounted.
+    mounted_node_count: int = 0
+    # Alias rows of mounted bridge packs (`cn_rel`): searchable strings, not concept nodes,
+    # so they are counted here instead of inflating `mounted_node_count`.
+    mounted_alias_count: int = 0
     active_packages: List[str] = Field(default_factory=list)
     sha256_verified: Optional[bool] = None
     raw_meta: Dict[str, str] = Field(default_factory=dict)

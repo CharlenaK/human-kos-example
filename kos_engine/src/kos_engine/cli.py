@@ -177,7 +177,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cfg.core_path, cfg.ext_dir, model_dir=cfg.model_dir, allow_local_only=cfg.allow_local_only
         )
         bridge = PersonalBridgeDB(cfg.bridge_db_path)
-        app = create_app(ws, bridge, static_map_dir=cfg.static_map_dir)
+        app = create_app(
+            ws,
+            bridge,
+            static_map_dir=cfg.static_map_dir,
+            settings_path=cfg.settings_path,
+        )
         try:
             uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
         finally:

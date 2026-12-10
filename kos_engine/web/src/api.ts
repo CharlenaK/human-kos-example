@@ -71,6 +71,19 @@ export interface MapPartition {
   };
 }
 
+export interface TopicCollection {
+  collection_id: string;
+  anchor_node_id: string;
+  anchor_label: string;
+  facet_type: FacetType;
+  /** Pack that supplied the anchor; absent from the mount set means "cannot open on map". */
+  pack_id?: string;
+  session_count: number;
+  effective_activation: number;
+  session_uids: string[];
+  cooccurring_facets: Record<string, string[]>;
+}
+
 export interface FacetCandidate {
   node_id: string;
   facet_type: FacetType;
@@ -170,13 +183,52 @@ export const kosApi = {
         schema_version: string;
         layout_version: string;
         core_node_count: number;
+        /** Core + every attached standard pack; what the map badge must report. */
+        mounted_node_count?: number;
+        /** Alias rows of mounted bridge packs (cn_rel): searchable strings, not concepts. */
+        mounted_alias_count?: number;
         active_packages: string[];
       };
       available_extensions: string[];
-      attached_extensions?: Record<string, { share_alike: boolean; local_only: boolean }>;
+      attached_extensions?: Record<
+        string,
+        { share_alike: boolean; local_only: boolean; node_count?: number; pack_kind?: "standard" | "cn_rel" }
+      >;
       /** pack_id -> 【中文全称（英文缩写）】; pack ids are storage keys, not reader-facing names. */
       extension_labels?: Record<string, string>;
+      /** Currently bound L1 core database (pre-fills the rebind form). */
+      core_path?: string;
+      ext_dir?: string | null;
     }>("/v1/meta"),
+
+  rebindCore: (payload: {
+    core_path: string;
+    ext_dir?: string | null;
+    allow_local_only?: boolean;
+    persist?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      core_path: string;
+      ext_dir: string | null;
+      persisted: boolean;
+      persist_error?: string | null;
+      meta: { schema_version: string; core_node_count: number };
+    }>("/v1/engine/rebind-core", {
+      method: "POST",
+      body: JSON.stringify({
+        core_path: payload.core_path,
+        ext_dir: payload.ext_dir ?? null,
+        allow_local_only: payload.allow_local_only ?? false,
+        persist: payload.persist ?? true,
+      }),
+    }),
+
+  getHealth: () =>
+    requestJson<{
+      status: string;
+      bridge_stats: { sessions: number; mappings: number; active_nodes: number };
+    }>("/health"),
 
   attachExtension: (pack_id: string) =>
     requestJson<{ pack_id: string; share_alike: boolean; local_only: boolean }>("/v1/extensions/attach", {
@@ -274,7 +326,13 @@ export const kosApi = {
         title: string;
         updated_at: string;
         dangling_at?: string | null;
-        mappings: Array<{ facet_type: FacetType; node_id: string; canonical_label: string }>;
+        mappings: Array<{
+          facet_type: FacetType;
+          node_id: string;
+          canonical_label: string;
+          pack_id?: string;
+          breadcrumb_path?: string;
+        }>;
       }>
     >("/v1/bridge/sessions?limit=30"),
 
@@ -310,18 +368,18 @@ export const kosApi = {
       },
     ),
 
-  getCollections: () =>
-    requestJson<
-      Array<{
-        collection_id: string;
-        anchor_node_id: string;
-        anchor_label: string;
-        facet_type: FacetType;
-        session_count: number;
-        effective_activation: number;
-        cooccurring_facets: Record<string, string[]>;
-      }>
-    >("/v1/bridge/collections?limit=20"),
+  getCollections: async (limit = 50): Promise<{ items: TopicCollection[]; total: number }> => {
+    const res = await fetch(`${API_ORIGIN}/v1/bridge/collections?limit=${limit}`);
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error(`HTTP ${res.status}: ${detail}`);
+    }
+    const items = (await res.json()) as TopicCollection[];
+    // The list is capped for display; the server puts the untouched anchor count in a
+    // header so the UI can say "showing N of M" instead of silently dropping the rest.
+    const headerTotal = Number(res.headers.get("X-KOS-Total-Anchors"));
+    return { items, total: Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : items.length };
+  },
 
   runSerendipity: () =>
     requestJson<{

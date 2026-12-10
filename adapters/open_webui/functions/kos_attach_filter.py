@@ -1,9 +1,9 @@
 """
 title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
-version: 0.2.0
+version: 0.3.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, deterministic /attach gc, B1 collapsible bubbles, and automatic KOS command history stripping from normal LLM turns.
+description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, and automatic KOS command history stripping from normal LLM turns.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 _ATTACH_CONFIRM_RE = re.compile(r"^/attach\s+confirm\s+(.+)$", re.IGNORECASE | re.DOTALL)
+_ATTACH_DETACH_RE = re.compile(r"^/attach\s+detach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _ATTACH_GC_RE = re.compile(r"^/attach\s+gc(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _ATTACH_MANUAL_RE = re.compile(r"^/attach(?:-manual|\s+manual)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _ATTACH_AUTO_RE = re.compile(r"^/attach(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -41,6 +42,20 @@ _FACET_TAG_META: Dict[str, Tuple[str, str]] = {
 }
 _KOS_TAG_PREFIXES: Tuple[str, ...] = tuple(prefix for prefix, _ in _FACET_TAG_META.values())
 _ATTACHED_TITLE_BADGE = "✦ "
+
+# Reverse side of the projection: a revoked mount must stop looking mounted. Status entries
+# carry the same flag the Auto-Attach Action writes, so either side can recognise them; the
+# prefixes cover trails written by older builds.
+_KOS_STATUS_FLAG = "kos_auto_attach"
+_LEGACY_KOS_STATUS_PREFIXES: Tuple[str, ...] = (
+    "KOS 自主挂载",
+    "初筛完成：",
+    "单分面检索 ",
+    "逐层下钻 ",
+    "子树递归 ",
+    "已自动挂载",
+    "已撤销该会话的 KOS 挂载",
+)
 
 _GC_AUTHORITY_NOTE = (
     "该动作已由插件在本次模型调用之前执行完毕（Filter 的 inlet 先于模型运行）。"
@@ -85,6 +100,34 @@ def _strip_model_tools(body: Dict[str, Any]) -> None:
     for key in ("tool_ids", "tools", "tool_servers"):
         if key in body:
             body[key] = [] if isinstance(body[key], list) else None
+
+
+async def _host_chat_title(chat_id: str) -> Optional[str]:
+    """Read the authoritative Open WebUI chat title, or return None when unavailable.
+
+    `body["metadata"]["title"]` is routinely absent in Filter payloads, so DB III used to
+    store the first user message truncated to 60 chars as the session title — a truncated
+    prompt, not the conversation's title. Temporary/incognito chats have no host row, and
+    every failure falls back to the existing heuristic instead of breaking the mount.
+    """
+    if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return None
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        title = await Chats.get_chat_title_by_id(chat_id)
+    except Exception:
+        return None
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    return None
+
+
+async def _apply_host_chat_title(session_payload: Dict[str, Any], chat_id: str) -> None:
+    """Override the payload title with the host chat title when one exists."""
+    title = await _host_chat_title(chat_id)
+    if title and not _KOS_CMD_PREFIX_RE.match(title):
+        session_payload["title"] = title
 
 
 def _content_to_text(content: Any) -> str:
@@ -428,6 +471,113 @@ async def _project_kos_to_open_webui(
     return summary
 
 
+def _is_kos_status_entry(entry: Any) -> bool:
+    """True for a status entry written when this chat was mounted (flagged or legacy)."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get(_KOS_STATUS_FLAG) is True:
+        return True
+    description = entry.get("description")
+    if not isinstance(description, str):
+        return False
+    return any(description.startswith(prefix) for prefix in _LEGACY_KOS_STATUS_PREFIXES)
+
+
+def _revocation_note(mappings_removed: int) -> str:
+    if mappings_removed > 0:
+        return f"已撤销该会话的 KOS 挂载（回收 {mappings_removed} 条映射）"
+    return "已撤销该会话的 KOS 挂载"
+
+
+async def _revoke_kos_projection(
+    chat_id: str,
+    user: Optional[Dict[str, Any]],
+    note: str,
+    emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+) -> Dict[str, Any]:
+    """Undo the one-way projection: unlink the KOS tags and collapse the KOS trail to *note*.
+
+    Only this chat loses the tag links; Open WebUI deletes a tag row solely when nothing
+    references it any more, so a label another session still uses keeps existing for that
+    session. Temporary chats and a missing host safely skip the cleanup.
+    """
+    summary: Dict[str, Any] = {
+        "tags_removed": [],
+        "tags_kept": [],
+        "trail_messages": 0,
+        "title_unbadged": False,
+        "skipped_reason": None,
+    }
+    if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        summary["skipped_reason"] = "unlisted_chat"
+        return summary
+    try:
+        from open_webui.models.chat_messages import ChatMessages  # type: ignore[import-not-found]
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+        from open_webui.models.tags import Tags  # type: ignore[import-not-found]
+    except Exception:
+        summary["skipped_reason"] = "host_unavailable"
+        return summary
+
+    user_id = str(user.get("id") or "").strip() if isinstance(user, dict) else ""
+
+    if user_id:
+        try:
+            existing = await Tags.get_tags_by_resource("chat", chat_id)
+        except Exception:
+            existing = []
+        names = [str(getattr(t, "name", "") or "").strip() for t in (existing or [])]
+        kos_names = [name for name in names if name and name.startswith(_KOS_TAG_PREFIXES)]
+        kept_names = [name for name in names if name and not name.startswith(_KOS_TAG_PREFIXES)]
+        if kos_names:
+            try:
+                # set_resource_tags() removes this chat links and drops only the tag rows
+                # that no other resource references any more (shared labels stay).
+                await Tags.set_resource_tags("chat", chat_id, kept_names, user_id)
+                summary["tags_removed"] = kos_names
+                summary["tags_kept"] = kept_names
+                if emitter is not None:
+                    await emitter({"type": "chat:tags", "data": kept_names})
+            except Exception as exc:
+                summary["tags_error"] = str(exc)[:160]
+
+    try:
+        messages_map = await ChatMessages.get_messages_map_by_chat_id(chat_id) or {}
+    except Exception:
+        messages_map = {}
+    for message_id, message in messages_map.items():
+        history = message.get("statusHistory")
+        if not isinstance(history, list) or not history:
+            continue
+        kept = [entry for entry in history if not _is_kos_status_entry(entry)]
+        if len(kept) == len(history):
+            continue
+        kept.append({"description": note, "done": True, _KOS_STATUS_FLAG: True})
+        try:
+            await Chats.upsert_message_to_chat_by_id_and_message_id(
+                chat_id, message_id, {"statusHistory": kept}
+            )
+            summary["trail_messages"] += 1
+        except Exception:
+            continue
+
+    try:
+        title = await Chats.get_chat_title_by_id(chat_id)
+        badge = _ATTACHED_TITLE_BADGE.strip()
+        if isinstance(title, str) and badge and title.startswith(badge):
+            new_title = title[len(badge):].strip()
+            if new_title:
+                updated = await Chats.update_chat_title_by_id(chat_id, new_title)
+                if updated is not None:
+                    summary["title_unbadged"] = True
+                    if emitter is not None:
+                        await emitter({"type": "chat:title", "data": new_title})
+    except Exception:
+        pass
+
+    return summary
+
+
 class Filter:
     class Valves(BaseModel):
         kos_api_url: str = Field(
@@ -631,6 +781,7 @@ class Filter:
     ) -> Dict[str, Any]:
         chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
         session_payload, query_text = self._build_session_and_query(body, messages, focus_hint=focus_hint)
+        await _apply_host_chat_title(session_payload, chat_id)
         if not query_text:
             note = "当前会话没有可供挂载的内容，请在对话后输入 `/attach` 或附带主题词如 `/attach 知识图谱`。"
             _remember_deterministic_text(chat_id, note)
@@ -773,6 +924,142 @@ class Filter:
             body["max_tokens"] = 16
             return body
 
+    async def _revoke_projection_for_rows(
+        self,
+        rows: List[Dict[str, Any]],
+        user: Optional[Dict[str, Any]],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+    ) -> int:
+        """Clean the Open WebUI projection of DB III rows that were just deleted."""
+        cleaned = 0
+        for row in rows or []:
+            external_id = str(row.get("external_session_id") or "").strip()
+            if not external_id:
+                continue
+            mappings = int(row.get("mappings_removed") or len(row.get("mappings") or []))
+            summary = await _revoke_kos_projection(
+                external_id, user, _revocation_note(mappings), emitter
+            )
+            if summary.get("tags_removed") or summary.get("trail_messages"):
+                cleaned += 1
+        return cleaned
+
+    async def _sweep_orphan_projections(
+        self,
+        user: Optional[Dict[str, Any]],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        known: Optional[set] = None,
+    ) -> int:
+        """Revoke KOS tags/trails on chats whose DB III record no longer exists.
+
+        Deletions made outside Open WebUI (the /map workbench calls the engine HTTP API
+        directly) leave the projection behind; this sweep is the host-side catch-up.
+        """
+        try:
+            from open_webui.models.tags import Tags  # type: ignore[import-not-found]
+        except Exception:
+            return 0
+        chat_ids = sorted(known) if known else []
+        if not chat_ids:
+            return 0
+        try:
+            tags_by_chat = await Tags.get_tags_by_resources("chat", chat_ids[:1000])
+        except Exception:
+            return 0
+        candidates = [
+            chat_id
+            for chat_id, tags in (tags_by_chat or {}).items()
+            if any(str((tag or {}).get("name") or "").startswith(_KOS_TAG_PREFIXES) for tag in tags)
+        ]
+        if not candidates:
+            return 0
+        try:
+            sessions = await self._request_json(
+                "GET",
+                "/v1/bridge/sessions",
+                params={"source_client": "open_webui", "limit": 500},
+            )
+        except Exception:
+            return 0
+        # A saturated page cannot prove a session is missing, so leave everything alone.
+        if not isinstance(sessions, list) or len(sessions) >= 500:
+            return 0
+        mounted = {str(s.get("external_session_id") or "") for s in sessions}
+        cleaned = 0
+        for chat_id in candidates:
+            if chat_id in mounted:
+                continue
+            summary = await _revoke_kos_projection(chat_id, user, _revocation_note(0), emitter)
+            if summary.get("tags_removed") or summary.get("trail_messages"):
+                cleaned += 1
+        return cleaned
+
+    async def _self_heal_projection(
+        self,
+        chat_id: str,
+        user: Optional[Dict[str, Any]],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+    ) -> int:
+        """Revoke a stale projection on a normal turn (e.g. after a /map deletion)."""
+        if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+            return 0
+        return await self._sweep_orphan_projections(user, emitter, {chat_id})
+
+    async def _handle_detach(
+        self,
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        messages: List[Dict[str, Any]],
+        chat_id: str,
+        user: Optional[Dict[str, Any]],
+    ) -> None:
+        """`/attach detach`: revoke this chat mount and undo its Open WebUI projection."""
+
+        async def publish(text: str) -> None:
+            if chat_id:
+                _remember_deterministic_text(chat_id, f"{text}\n\n{_GC_OVERRIDE_SUFFIX}")
+            await self._emit_message(emitter, text)
+
+        deleted = False
+        removed = 0
+        if chat_id:
+            result = await self._request_json(
+                "DELETE",
+                "/v1/bridge/sessions/by-external",
+                params={
+                    "source_client": "open_webui",
+                    "external_session_id": chat_id,
+                    "reclaim_activation": "true",
+                },
+            )
+            deleted = bool(result.get("deleted"))
+            removed = int(result.get("mappings_removed") or 0)
+
+        projection = await _revoke_kos_projection(
+            chat_id, user, _revocation_note(removed), emitter
+        )
+        tags = len(projection.get("tags_removed") or [])
+        trail = int(projection.get("trail_messages") or 0)
+        if deleted:
+            headline = f"**已撤销该会话的 KOS 挂载**：DB III 记录已删除，回收 {removed} 条映射。"
+        else:
+            headline = "**该会话在 DB III 中没有挂载记录**，本次只清理投影残留。"
+        detail = f"清理 {tags} 个 KOS 原生标签、{trail} 条消息的状态轨迹"
+        if projection.get("title_unbadged"):
+            detail += "，并去掉标题上的 `✦ ` 徽章"
+        detail += "。"
+        body_text = headline + detail
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": f"[Human KOS /attach detach] {body_text}\n\n{_GC_AUTHORITY_NOTE}",
+            },
+        )
+        await publish(f"**Human KOS 插件输出（非模型生成）**\n\n{body_text}")
+        await self._emit_status(
+            emitter, f"已撤销挂载：{tags} 个标签、{trail} 条轨迹", done=True
+        )
+
     async def _handle_gc(
         self,
         args: str,
@@ -845,30 +1132,41 @@ class Filter:
             return
 
         if len(targets) == 1 and targets[0].lower() in {"all", "全部"}:
+            pending = await self._request_json(
+                "GET",
+                "/v1/bridge/sessions/dangling",
+                params={"source_client": "open_webui", "limit": 500},
+            )
             result = await self._post_json(
                 "/v1/bridge/sessions/purge",
                 {"source_client": "open_webui", "reclaim_activation": True},
             )
+            projections = await self._revoke_projection_for_rows(pending or [], user, emitter)
+            projection_note = f"，并撤销 {projections} 条会话的标签与轨迹" if projections else ""
             messages.insert(
                 0,
                 {
                     "role": "system",
                     "content": (
                         f"[Human KOS /attach gc] 已清理 {result.get('purged', 0)} 条 dangling 会话，"
-                        f"回收 {result.get('mappings_removed', 0)} 条锚点。\n\n" + _GC_AUTHORITY_NOTE
+                        f"回收 {result.get('mappings_removed', 0)} 条锚点{projection_note}。\n\n"
+                        + _GC_AUTHORITY_NOTE
                     ),
                 },
             )
             await publish(
                 "**Human KOS 插件输出（非模型生成）**\n\n"
                 f"**已清理 {result.get('purged', 0)} 条 dangling 会话**，回收 "
-                f"{result.get('mappings_removed', 0)} 条锚点、{result.get('activation_reclaimed', 0)} 个独占激活。"
+                f"{result.get('mappings_removed', 0)} 条锚点、{result.get('activation_reclaimed', 0)} 个独占激活"
+                + projection_note
+                + "。"
             )
             await self._emit_status(emitter, f"已清理 {result.get('purged', 0)} 条待清理会话", done=True)
             return
 
         removed = 0
         mappings_removed = 0
+        deleted_rows: List[Dict[str, Any]] = []
         for uid in targets:
             if not re.fullmatch(r"sess_[A-Za-z0-9]+", uid):
                 continue
@@ -879,19 +1177,23 @@ class Filter:
             )
             removed += 1 if res.get("deleted") else 0
             mappings_removed += int(res.get("mappings_removed") or 0)
+            if res.get("deleted"):
+                deleted_rows.append(res)
+        projections = await self._revoke_projection_for_rows(deleted_rows, user, emitter)
+        projection_note = f"，并撤销 {projections} 条会话的标签与轨迹" if projections else ""
         messages.insert(
             0,
             {
                 "role": "system",
                 "content": (
-                    f"[Human KOS /attach gc] 已删除 {removed} 条会话，回收 {mappings_removed} 条锚点。\n\n"
+                    f"[Human KOS /attach gc] 已删除 {removed} 条会话，回收 {mappings_removed} 条锚点{projection_note}。\n\n"
                     + _GC_AUTHORITY_NOTE
                 ),
             },
         )
         await publish(
             "**Human KOS 插件输出（非模型生成）**\n\n"
-            f"**已删除 {removed} 条会话**，回收 {mappings_removed} 条锚点。"
+            f"**已删除 {removed} 条会话**，回收 {mappings_removed} 条锚点" + projection_note + "。"
         )
         await self._emit_status(emitter, f"已删除 {removed} 条会话", done=True)
 
@@ -932,6 +1234,10 @@ class Filter:
         expired = [str(uid) for uid in (ttl.get("expired") or [])]
         renewed = [str(uid) for uid in (ttl.get("renewed") or [])]
 
+        # Deletions done outside Open WebUI (e.g. the /map workbench) leave KOS tags and
+        # status trails behind; the same projection check sweeps them up here.
+        projections = await self._sweep_orphan_projections(user, emitter, known)
+
         lines = [
             "[Human KOS /attach gc scan 对账结果]",
             f"- DB III 中本 Client 会话：{scanned} 条",
@@ -942,6 +1248,10 @@ class Filter:
             lines.append(
                 f"- 另有 {len(unlisted)} 条临时会话（以 temporary: / local: 开头）未列入会话清单，"
                 "未超期前按存活处理、不参与判删"
+            )
+        if projections:
+            lines.append(
+                f"- 清理残留投影：{projections} 条会话（DB III 已无记录，KOS 标签与轨迹已撤销）"
             )
         if ttl.get("enabled") and ttl.get("error"):
             lines.append(f"- 临时会话 TTL：检查失败（{ttl['error']}），本次没有标记任何记录")
@@ -1100,6 +1410,7 @@ class Filter:
                 return body
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
             session_payload, _ = self._build_session_and_query(body, messages)
+            await _apply_host_chat_title(session_payload, chat_id)
             await self._emit_status(__event_emitter__, "正在校验 L1 节点并写入 DB III…", done=False)
             result = await self._post_json(
                 "/v1/bridge/attach/confirm",
@@ -1138,6 +1449,14 @@ class Filter:
             )
             _remember_deterministic_text(chat_id, collapsible)
             await self._emit_status(__event_emitter__, f"已挂载 {len(applied)} 个五维锚点至 DB III{tag_suffix}", done=True)
+            _strip_model_tools(body)
+            return body
+
+        # 1.5 Manual revocation: /attach detach [说明]
+        m_detach = _ATTACH_DETACH_RE.match(user_text)
+        if m_detach:
+            chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
+            await self._handle_detach(__event_emitter__, messages, chat_id, __user__)
             _strip_model_tools(body)
             return body
 
@@ -1186,6 +1505,13 @@ class Filter:
             )
 
         # 5. Normal conversation turn: strip historical KOS command pairs so KOS ops stay session-unrelated.
+        chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
+        # A mount deleted outside Open WebUI (e.g. the /map workbench) leaves its tags and
+        # status trail behind; the next turn in that chat revokes the stale projection.
+        try:
+            await self._self_heal_projection(chat_id, __user__, __event_emitter__)
+        except Exception:
+            pass
         if self.valves.strip_kos_history:
             stripped = strip_kos_command_turns(messages)
             if stripped:

@@ -257,6 +257,7 @@ class KosWorkspace:
                 built_at=raw.get("built_at"),
                 packed_at=raw.get("packed_at"),
                 core_node_count=core_count,
+                mounted_node_count=core_count,
                 active_packages=["core"],
                 sha256_verified=self._sha256_verified,
                 raw_meta=raw,
@@ -264,7 +265,16 @@ class KosWorkspace:
 
     def get_meta(self) -> KosMetaManifest:
         with self._lock:
-            return self._meta.model_copy(update={"active_packages": self.active_packages})
+            attached = list(self._attached.values())
+            mounted_standard = sum(p.node_count for p in attached if p.pack_kind == "standard")
+            mounted_alias = sum(p.node_count for p in attached if p.pack_kind == "cn_rel")
+            return self._meta.model_copy(
+                update={
+                    "active_packages": ["core", *sorted(self._attached.keys())],
+                    "mounted_node_count": self._meta.core_node_count + mounted_standard,
+                    "mounted_alias_count": mounted_alias,
+                }
+            )
 
     def attach_extension(self, pack_id: str) -> AttachedPackInfo:
         if pack_id not in KNOWN_EXT_PACKS:

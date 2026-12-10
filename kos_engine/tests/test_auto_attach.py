@@ -141,7 +141,13 @@ def test_auto_attach_prepare_and_multistep_tree_drill_commit(env) -> None:
                             "name": "kos_commit_attach",
                             "arguments": json.dumps(
                                 {
-                                    "bindings": [{"facet_type": "PROCESS", "node_id": "ccs:ROOT"}],
+                                    "bindings": [
+                                        {
+                                            "facet_type": "PROCESS",
+                                            "node_id": "ccs:ROOT",
+                                            "reason": "词表总根，作为反例",
+                                        }
+                                    ],
                                     "rationale": "bad root",
                                 }
                             ),
@@ -175,8 +181,18 @@ def test_auto_attach_prepare_and_multistep_tree_drill_commit(env) -> None:
                             "arguments": json.dumps(
                                 {
                                     "bindings": [
-                                        {"facet_type": "PROCESS", "node_id": proc_node, "confidence": 0.93},
-                                        {"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.88},
+                                        {
+                                            "facet_type": "PROCESS",
+                                            "node_id": proc_node,
+                                            "confidence": 0.93,
+                                            "reason": "子树检索命中的机器学习过程节点，breadcrumb 与对话方法学一致",
+                                        },
+                                        {
+                                            "facet_type": "STANCE",
+                                            "node_id": stance_node,
+                                            "confidence": 0.88,
+                                            "reason": "对话以协作推理展开，匹配该认知姿态",
+                                        },
                                     ],
                                     "rationale": "围绕机器学习过程与协作姿态挂载核心概念",
                                 }
@@ -209,30 +225,56 @@ def test_auto_attach_step_json_content_fallback(env) -> None:
     ws, _, client = env
     stance_atlas = ws.get_taxonomy_atlas(facet="STANCE", include_l2=False)
     stance_node = stance_atlas.sections[0].roots[0].node_id
+    json_block = (
+        "```json\n"
+        + json.dumps(
+            {
+                "bindings": [
+                    {
+                        "facet_type": "STANCE",
+                        "node_id": stance_node,
+                        "confidence": 0.85,
+                        "reason": "对话以验证性推理展开，匹配该认知姿态",
+                    }
+                ],
+                "rationale": "JSON 块兜底提交",
+            },
+            ensure_ascii=False,
+        )
+        + "\n```"
+    )
 
+    session = {
+        "source_client": "cli",
+        "external_session_id": "json-fallback-1",
+        "title": "JSON 回退测试",
+        "content_text": "测试无原生 tool_calls 的小模型回退。",
+    }
+
+    # Step 1: a JSON-only model tries to commit straight from the pre-warmed pool -> rejected
+    # so the analysis/drill-down phase gets a chance to check the breadcrumb (BUG-15).
+    r_guard = client.post(
+        "/v1/bridge/attach/auto/step",
+        json={
+            "session": session,
+            "step": 1,
+            "max_steps": 3,
+            "assistant_message": {"role": "assistant", "content": json_block},
+        },
+    )
+    assert r_guard.status_code == 200
+    guard_body = r_guard.json()
+    assert guard_body["status"] == "continue"
+    assert "不得在第 1 步直接挂载" in guard_body["tool_messages"][0]["content"]
+
+    # Step 2: the same JSON block is accepted after the analysis turn
     r = client.post(
         "/v1/bridge/attach/auto/step",
         json={
-            "session": {
-                "source_client": "cli",
-                "external_session_id": "json-fallback-1",
-                "title": "JSON 回退测试",
-                "content_text": "测试无原生 tool_calls 的小模型回退。",
-            },
-            "step": 1,
+            "session": session,
+            "step": 2,
             "max_steps": 3,
-            "assistant_message": {
-                "role": "assistant",
-                "content": f"```json\n"
-                + json.dumps(
-                    {
-                        "bindings": [{"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.85}],
-                        "rationale": "JSON 块兜底提交",
-                    },
-                    ensure_ascii=False,
-                )
-                + f"\n```",
-            },
+            "assistant_message": {"role": "assistant", "content": json_block},
         },
     )
     assert r.status_code == 200
@@ -240,6 +282,7 @@ def test_auto_attach_step_json_content_fallback(env) -> None:
     assert body["status"] == "committed"
     assert len(body["result"]["applied_bindings"]) == 1
     assert body["result"]["applied_bindings"][0]["binding_source"] == "auto_attach"
+    assert body["result"]["session"]["metadata"]["auto_attach_review"]
 
 
 @pytest.mark.asyncio
@@ -300,8 +343,18 @@ async def test_run_auto_attach_direct_runner_and_missing_llm_guard(env) -> None:
                         "arguments": json.dumps(
                             {
                                 "bindings": [
-                                    {"facet_type": "PROCESS", "node_id": sec_node, "confidence": 0.91},
-                                    {"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.87},
+                                    {
+                                        "facet_type": "PROCESS",
+                                        "node_id": sec_node,
+                                        "confidence": 0.91,
+                                        "reason": "子树递归定位到安全过程节点，breadcrumb 与对话主题一致",
+                                    },
+                                    {
+                                        "facet_type": "STANCE",
+                                        "node_id": stance_node,
+                                        "confidence": 0.87,
+                                        "reason": "对话为防御性分析，匹配该认知姿态",
+                                    },
                                 ],
                                 "rationale": "通过子树递归定位安全过程节点",
                             }

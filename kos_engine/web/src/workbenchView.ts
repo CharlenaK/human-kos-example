@@ -27,6 +27,14 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
 
   const selectedBindings = new Map<string, { facet_type: FacetType; node_id: string; pack_id: string; confidence: number }>();
 
+  // The collection list is a *complete* ledger: every anchor gets a row. The first page
+  // keeps the card scannable, `collectionsExpanded` asks for the full set (at most 5
+  // anchors per one of the 500 sessions the engine materialises), and the summary line
+  // always reports the untouched total so no anchor can silently disappear.
+  const COLLECTIONS_PAGE = 50;
+  const COLLECTIONS_ALL = 5000;
+  let collectionsExpanded = false;
+
   function syncConfirmBtn(): void {
     confirmBtn.disabled = selectedBindings.size === 0;
   }
@@ -183,12 +191,40 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
 
   async function refreshBridge(): Promise<void> {
     try {
-      const [cols, sessions] = await Promise.all([kosApi.getCollections(), kosApi.getSessions()]);
+      const limit = collectionsExpanded ? COLLECTIONS_ALL : COLLECTIONS_PAGE;
+      const [cols, sessions, health, meta] = await Promise.all([
+        kosApi.getCollections(limit),
+        kosApi.getSessions(),
+        kosApi.getHealth().catch(() => null),
+        kosApi.getMeta().catch(() => null),
+      ]);
+      // A mapping can outlive its extension mount: the pack is detached, so the node is no
+      // longer resolvable on the map (only the core-embedded subset stays). Say so instead
+      // of leaving the user to conclude the detach failed.
+      const mountedPacks = new Set<string>(["core", ...Object.keys(meta?.attached_extensions || {})]);
+      const packIsMounted = (packId?: string): boolean => {
+        const pack = packId || "core";
+        return pack === "core" || mountedPacks.has(pack);
+      };
+
       collectionsOut.innerHTML = "";
-      if (cols.length === 0) {
+      if (cols.total === 0) {
         collectionsOut.innerHTML = `<div class="kos-row-meta">暂无动态专题集合。</div>`;
       } else {
-        for (const col of cols) {
+        const unmountedAnchors = cols.items.filter((c) => !packIsMounted(c.pack_id)).length;
+        const summary = document.createElement("div");
+        summary.className = "kos-row-meta";
+        summary.textContent =
+          (cols.items.length < cols.total
+            ? `共 ${cols.total} 个锚点，当前显示前 ${cols.items.length} 个（五个分面全部纳入）。`
+            : `共 ${cols.total} 个锚点（五个分面全部纳入）。`) +
+          (unmountedAnchors > 0
+            ? ` 其中 ${unmountedAnchors} 个锚点所属扩展包当前未挂载（仅账本可见）。`
+            : "");
+        collectionsOut.appendChild(summary);
+
+        for (const col of cols.items) {
+          const mounted = packIsMounted(col.pack_id);
           const el = document.createElement("div");
           el.className = "kos-inner-row";
           el.innerHTML = `
@@ -197,12 +233,35 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
                 <span class="kos-swatch" data-facet="${col.facet_type}"></span>
                 <span class="kos-row-label">${escapeHtml(col.anchor_label)}</span>
                 <span class="kos-badge-neutral">${col.session_count} 会话</span>
+                ${
+                  mounted
+                    ? ""
+                    : `<span class="kos-badge-neutral kos-badge-warn" title="扩展包 ${escapeHtml(col.pack_id || "")} 当前未挂载，地图上无法打开该锚点">${escapeHtml(col.pack_id || "")} 未挂载</span>`
+                }
               </div>
-              <span class="kos-code-id">${escapeHtml(col.anchor_node_id)} · 有效激活 ${col.effective_activation.toFixed(2)}</span>
+              <span class="kos-code-id">${col.facet_type} · ${escapeHtml(col.anchor_node_id)} · 有效激活 ${col.effective_activation.toFixed(2)}</span>
             </div>
             <span class="kos-heat-cell" title="有效激活度"></span>
           `;
           collectionsOut.appendChild(el);
+        }
+
+        if (cols.total > COLLECTIONS_PAGE) {
+          const footer = document.createElement("div");
+          footer.className = "kos-hud-row";
+          const expandBtn = document.createElement("button");
+          expandBtn.type = "button";
+          expandBtn.className = "kos-btn kos-btn-secondary";
+          expandBtn.textContent = collectionsExpanded
+            ? `收起至前 ${COLLECTIONS_PAGE} 个锚点`
+            : `显示全部 ${cols.total} 个锚点`;
+          expandBtn.setAttribute("aria-expanded", String(collectionsExpanded && cols.items.length >= cols.total));
+          expandBtn.addEventListener("click", () => {
+            collectionsExpanded = !collectionsExpanded;
+            void refreshBridge();
+          });
+          footer.appendChild(expandBtn);
+          collectionsOut.appendChild(footer);
         }
       }
 
@@ -211,11 +270,18 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
         sessionsOut.innerHTML = `<div class="kos-row-meta">DB III 当前为干净状态（0 条会话）。</div>`;
       } else {
         for (const s of sessions) {
-          sessionsOut.appendChild(renderSessionRow(s));
+          sessionsOut.appendChild(renderSessionRow(s, packIsMounted));
         }
         const dangling = sessions.filter((s) => Boolean(s.dangling_at));
         if (dangling.length > 0) {
           sessionsOut.appendChild(renderPurgeRow(dangling.length));
+        }
+        const totalSessions = health?.bridge_stats?.sessions ?? sessions.length;
+        if (totalSessions > sessions.length) {
+          const note = document.createElement("div");
+          note.className = "kos-row-meta";
+          note.textContent = `仅列出最近 ${sessions.length} 条会话，DB III 共 ${totalSessions} 条。`;
+          sessionsOut.appendChild(note);
         }
       }
     } catch (err) {
@@ -224,17 +290,35 @@ export function initWorkbench(cb: WorkbenchCallbacks): { refresh: () => Promise<
   }
 
   /** One DB III session card with a two-step, in-place delete confirmation. */
-  function renderSessionRow(s: {
-    session_uid: string;
-    source_client: string;
-    title: string;
-    dangling_at?: string | null;
-    mappings: Array<{ facet_type: FacetType; canonical_label: string }>;
-  }): HTMLElement {
+  function renderSessionRow(
+    s: {
+      session_uid: string;
+      source_client: string;
+      title: string;
+      dangling_at?: string | null;
+      mappings: Array<{
+        facet_type: FacetType;
+        canonical_label: string;
+        pack_id?: string;
+        breadcrumb_path?: string;
+      }>;
+    },
+    packIsMounted: (packId?: string) => boolean,
+  ): HTMLElement {
     const el = document.createElement("div");
     el.className = "kos-inner-row";
+    // The mapping badge carries the pack + breadcrumb in its tooltip: a detach removes the
+    // extension node from the map while the ledger row (correctly) remains.
     const tags = s.mappings
-      .map((m) => `<span class="kos-badge-neutral">${escapeHtml(m.facet_type)}: ${escapeHtml(m.canonical_label)}</span>`)
+      .map((m) => {
+        const pack = m.pack_id || "core";
+        const missing = !packIsMounted(pack);
+        const cls = missing ? "kos-badge-neutral kos-badge-warn" : "kos-badge-neutral";
+        const hint = `${missing ? `所属扩展包 ${pack} 当前未挂载；` : ""}面包屑：${m.breadcrumb_path || "无"}`;
+        return `<span class="${cls}" title="${escapeHtml(hint)}">${escapeHtml(m.facet_type)}: ${escapeHtml(m.canonical_label)}${
+          missing ? ` · ${escapeHtml(pack)} 未挂载` : ""
+        }</span>`;
+      })
       .join(" ");
     const danglingBadge = s.dangling_at
       ? `<span class="kos-badge-neutral" title="源客户端已报告该会话被删除，或临时会话（temporary:/local:）已超过 TTL">源会话已删除</span>`
