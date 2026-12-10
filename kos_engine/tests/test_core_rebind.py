@@ -58,6 +58,10 @@ def test_from_env_prefers_persisted_core_unless_explicit(
     alt_core = tmp_path / "alt_core.sqlite"
     alt_core.write_bytes(b"")
     save_engine_settings(root / ".kos_local" / "engine_settings.json", core_path=alt_core, ext_dir=None)
+    # CI exports KOS_CORE_DB for the downloaded L1; env outranks persisted settings by design,
+    # so clear it to exercise the "persisted survives a restart" path.
+    monkeypatch.delenv("KOS_CORE_DB", raising=False)
+    monkeypatch.delenv("KOS_EXT_DIR", raising=False)
     monkeypatch.setattr(config_module, "_default_repo_root", lambda: root)
 
     cfg = config_module.EngineConfig.from_env()
