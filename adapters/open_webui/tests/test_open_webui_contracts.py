@@ -821,3 +821,146 @@ async def test_filter_autonomous_attach_b1_collapsible_and_history_stripping(tmp
         ws.close()
 
 
+class _FakeOwuiTag:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeOwuiHost:
+    """In-memory stand-in for open_webui.models.tags.Tags and open_webui.models.chats.Chats."""
+
+    def __init__(self, initial_tags=None, initial_titles=None) -> None:
+        self.resource_tags = {k: list(v) for k, v in (initial_tags or {}).items()}
+        self.tag_colors = {}
+        self.titles = dict(initial_titles or {})
+
+    async def get_tags_by_resource(self, resource_type: str, resource_id: str):
+        return [_FakeOwuiTag(n) for n in self.resource_tags.get(resource_id, [])]
+
+    async def set_resource_tags(self, resource_type: str, resource_id: str, names, user_id: str):
+        self.resource_tags[resource_id] = list(names)
+
+    async def update_tag_color_by_name_and_user_id(self, name: str, user_id: str, color: str):
+        self.tag_colors[(user_id, name)] = color
+        return True
+
+    async def update_chat_tags_by_id(self, chat_id: str, tags):
+        self.resource_tags[chat_id] = list(tags)
+
+    async def get_chat_title_by_id(self, chat_id: str):
+        return self.titles.get(chat_id)
+
+    async def update_chat_title_by_id(self, chat_id: str, title: str):
+        self.titles[chat_id] = title
+        return {"id": chat_id, "title": title}
+
+
+@pytest.mark.asyncio
+async def test_owui_native_tag_projection_and_title_badge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FEAT-20: 5-facet anchors project to colored Open WebUI native tags, preserving user tags & idempotent title badge."""
+    import sys
+    import types
+
+    action_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action_proj"
+    )
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_proj"
+    )
+
+    host = _FakeOwuiHost(
+        initial_tags={"chat-1": ["my-manual-tag", "域·旧概念"]},
+        initial_titles={"chat-1": "拜占庭史与反事实推演"},
+    )
+    owui_pkg = types.ModuleType("open_webui")
+    models_pkg = types.ModuleType("open_webui.models")
+    chats_mod = types.ModuleType("open_webui.models.chats")
+    tags_mod = types.ModuleType("open_webui.models.tags")
+    chats_mod.Chats = host
+    tags_mod.Tags = host
+    monkeypatch.setitem(sys.modules, "open_webui", owui_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
+    monkeypatch.setitem(sys.modules, "open_webui.models.tags", tags_mod)
+
+    bindings = [
+        {"facet_type": "DOMAIN", "node_id": "oa:T1", "canonical_label": "Byzantine History"},
+        {"facet_type": "ACTIVITY", "node_id": "ic:1", "canonical_label": "历史与考古"},
+        {"facet_type": "PROCESS", "node_id": "ccs:1", "canonical_label": "反事实推演"},
+        {"facet_type": "ARTIFACT", "node_id": "aat:1", "canonical_label": "初唐"},
+        {"facet_type": "STANCE", "node_id": "aei:1", "canonical_label": "思想实验"},
+        # Duplicate label in same facet should be deduplicated
+        {"facet_type": "STANCE", "node_id": "aei:2", "canonical_label": "思想实验"},
+    ]
+    events = []
+
+    async def emitter(ev):
+        events.append(ev)
+
+    proj = await action_mod._project_kos_to_open_webui(
+        "chat-1",
+        bindings,
+        {"id": "user-42"},
+        emitter,
+        sync_tags=True,
+        mark_title_badge=True,
+    )
+
+    # Preserves user's non-KOS tag, replaces stale KOS tag, normalizes whitespace to '_' for tag: search
+    assert host.resource_tags["chat-1"] == [
+        "my-manual-tag",
+        "域·Byzantine_History",
+        "活·历史与考古",
+        "法·反事实推演",
+        "物·初唐",
+        "姿·思想实验",
+    ]
+    assert host.tag_colors == {
+        ("user-42", "域·Byzantine_History"): "blue",
+        ("user-42", "活·历史与考古"): "green",
+        ("user-42", "法·反事实推演"): "teal",
+        ("user-42", "物·初唐"): "amber",
+        ("user-42", "姿·思想实验"): "violet",
+    }
+    assert host.titles["chat-1"] == "✦ 拜占庭史与反事实推演"
+    assert proj["title_updated"] is True
+    assert [e["type"] for e in events] == ["chat:tags", "chat:title"]
+
+    # Second run is idempotent on title badge (never becomes '✦ ✦ ...')
+    events.clear()
+    proj2 = await filter_mod._project_kos_to_open_webui(
+        "chat-1",
+        bindings,
+        {"id": "user-42"},
+        emitter,
+        sync_tags=True,
+        mark_title_badge=True,
+    )
+    assert host.titles["chat-1"] == "✦ 拜占庭史与反事实推演"
+    assert proj2["title_updated"] is False
+    assert [e["type"] for e in events] == ["chat:tags"]
+
+    # Incognito / temporary chats are safely skipped without touching host tables
+    events.clear()
+    proj_tmp = await action_mod._project_kos_to_open_webui(
+        "temporary:sess:1234",
+        bindings,
+        {"id": "user-42"},
+        emitter,
+        sync_tags=True,
+        mark_title_badge=True,
+    )
+    assert proj_tmp["skipped_reason"] == "unlisted_chat"
+    assert events == []
+
+    # Disabled valves do nothing
+    proj_off = await filter_mod._project_kos_to_open_webui(
+        "chat-1",
+        bindings,
+        {"id": "user-42"},
+        emitter,
+        sync_tags=False,
+        mark_title_badge=False,
+    )
+    assert proj_off["skipped_reason"] == "disabled"
+    assert events == []
