@@ -43,15 +43,16 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IG
 
 _SYSTEM_PROMPT = """你是 Human KOS 五维正交知识图谱的自主挂载器（Autonomous KOS Attacher）。
 你的任务：阅读一段对话或查询主题，结合已提供的「5 分面初筛候选池」与「分类目录骨架（Taxonomy Atlas）」，
-按需使用树形下钻/子树递归检索/单分面精确检索工具核实概念，然后**自主决策并直接调用 `kos_commit_attach`** 完成挂载。
+按需使用树形下钻/子树递归检索/单分面精确检索工具核实概念，**逐项核验语义后**再调用 `kos_commit_attach` 完成挂载。
 
 硬性规则：
 1. 五个分面物理正交：DOMAIN（领域学科）、ACTIVITY（人类活动/职业/技能）、PROCESS（计算与研究过程）、ARTIFACT（器物/材料/作品/历史分期）、STANCE（人机交互模式与认知姿态）。
 2. 绝对不要编造 node_id，也不要跨分面填写 node_id；每个绑定项的 `facet_type` 与 `node_id` 必须严格来自工具或候选池返回的真实 L1 节点。
 3. 优先选择具体、有信息量的概念节点（非 depth=0 词表总根节点）；每个相关分面选 1–2 个最贴切的锚点，总计通常 3–8 个；与话题确实无关的分面可以不选（宁缺毋滥）。
 4. STANCE 分面总共只有 10 个节点，已在目录中全量列出，请直接从中选取最符合对话交互姿态的 1–2 个。
-5. 若初筛候选已高度贴切，可直接调用 `kos_commit_attach`（无需多余轮次）；若某分面初筛偏泛或挂载了零向量扩展包（如 AAT/LCSH/Glottolog/DILA），优先使用 `kos_list_children`、`kos_search_subtree` 或 `kos_search_facet` 精钻 1–2 步后再提交。
-6. 不要向用户提问、不要等待确认；必须在限定步数内调用 `kos_commit_attach` 完成挂载。"""
+5. **初筛候选池只是检索起点，不得直接提交**：提交前必须逐一核验每个拟挂载锚点的 `breadcrumb_path` 是否与对话主题语义一致。同名不同义必须排除或下钻确认正确分支（例如 AAT 的 "Manga" 是非洲 Kanuri 样式，而 "manga" 才是日本漫画；两者标签都写作「曼加」）。初筛偏泛或来自零向量扩展包（AAT/LCSH/Glottolog/DILA）时，必须用 `kos_list_children`、`kos_search_subtree` 或 `kos_search_facet` 精钻至少 1 步。
+6. 提交时每个 binding 必须填写 `reason`（一句话说明该节点的 breadcrumb 为何与对话语义一致）；缺失 `reason` 的提交会被校验退回。
+7. 不要向用户提问、不要等待确认；必须在限定步数内完成核验并调用 `kos_commit_attach` 完成挂载。"""
 
 
 def build_auto_attach_tools() -> List[Dict[str, Any]]:
@@ -154,7 +155,8 @@ def build_auto_attach_tools() -> List[Dict[str, Any]]:
                 "name": "kos_commit_attach",
                 "description": (
                     "Commit the final selected 5-facet anchor bindings to DB III. "
-                    "Call this once you have verified the exact L1 node_ids."
+                    "Call this only after verifying each node's breadcrumb against the conversation "
+                    "(the first step cannot commit; every binding needs a `reason`)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -169,8 +171,16 @@ def build_auto_attach_tools() -> List[Dict[str, Any]]:
                                     "node_id": {"type": "string"},
                                     "pack_id": {"type": "string", "default": "core"},
                                     "confidence": {"type": "number", "default": 0.9},
+                                    "reason": {
+                                        "type": "string",
+                                        "description": (
+                                            "Required: why this node's breadcrumb matches the conversation. "
+                                            "Use it to state that a same-label homonym (e.g. AAT African 'Manga' "
+                                            "vs comics 'manga') was checked and ruled out."
+                                        ),
+                                    },
                                 },
-                                "required": ["facet_type", "node_id"],
+                                "required": ["facet_type", "node_id", "reason"],
                             },
                         },
                         "rationale": {
@@ -249,6 +259,16 @@ def prepare_auto_attach(
 
     cand_lines: List[str] = ["## 五维正交初筛候选池（Hybrid/BM25 预热）"]
     counts: Dict[str, int] = {}
+    # Same-label collisions inside one candidate pool are exactly where homonyms go wrong
+    # (AAT "Manga" = African style vs "manga" = Japanese comics). Mark them in the prompt so
+    # the model is told to compare breadcrumbs instead of trusting the label.
+    label_index: Dict[str, List[str]] = {}
+    for facet in ALL_FACETS:
+        for c in proposal.candidates_by_facet.get(facet, []):
+            for raw in (c.canonical_label_zh, c.canonical_label_en):
+                label = (raw or "").strip().lower()
+                if label:
+                    label_index.setdefault(label, []).append(c.node_id)
     for facet in ALL_FACETS:
         cands = proposal.candidates_by_facet.get(facet, [])
         counts[facet] = len(cands)
@@ -257,8 +277,17 @@ def prepare_auto_attach(
             cand_lines.append("- （初筛无命中，可用目录骨架下钻或换词检索）")
         for c in cands:
             lbl = _fmt_label(c.canonical_label_zh, c.canonical_label_en, c.node_id)
+            dup_ids = sorted(
+                {
+                    nid
+                    for raw in (c.canonical_label_zh, c.canonical_label_en)
+                    for nid in label_index.get((raw or "").strip().lower(), [])
+                    if nid != c.node_id
+                }
+            )
+            dup_note = f" ⚠同名候选：{', '.join(dup_ids)}（务必核对 breadcrumb）" if dup_ids else ""
             cand_lines.append(
-                f"- `{c.node_id}` [pack={c.pack_id}] **{lbl}** | {c.breadcrumb_path} (IC={c.info_content:.2f})"
+                f"- `{c.node_id}` [pack={c.pack_id}] **{lbl}** | {c.breadcrumb_path} (IC={c.info_content:.2f}){dup_note}"
             )
 
     excerpt = req.query_text.strip()[:3000]
@@ -267,7 +296,11 @@ def prepare_auto_attach(
             f"## 待挂载对话内容 / 主题\n{excerpt}",
             "\n".join(cand_lines),
             _format_atlas_compact(atlas),
-            f"步数上限：{req.max_steps} 步。请自主判断是否需要进一步树形下钻或单分面检索，随后直接调用 `kos_commit_attach` 提交挂载。",
+            (
+                f"步数上限：{req.max_steps} 步。初筛候选只是起点：请先核验 breadcrumb 与同名概念"
+                "（必要时树形下钻 1–2 步），再调用 `kos_commit_attach`，并为每个 binding 填写 `reason`。"
+                "第 1 步直接提交会被退回。"
+            ),
         ]
     )
     total_cands = sum(counts.values())
@@ -340,6 +373,7 @@ def _validate_candidate_bindings(
         except Exception:
             conf = 0.9
         conf = max(0.0, min(1.0, conf))
+        reason = str(item.get("reason") or "").strip()
 
         if facet not in ALL_FACETS:
             errors.append(f"非法分面 '{facet}'（node_id={nid}）")
@@ -364,6 +398,12 @@ def _validate_candidate_bindings(
         if bool(node.get("is_root", 0)) and int(node.get("depth", 0)) == 0:
             errors.append(f"节点 '{nid}' 是 depth=0 词表总根，请选择更具体的概念节点")
             continue
+        # Every committed anchor must carry the model's semantic check. Without it the
+        # "initial candidate pool" would be committed verbatim — the failure mode where a
+        # label match ("曼加") is accepted without looking at its breadcrumb.
+        if not reason:
+            errors.append(f"节点 '{nid}' 缺少 reason：必须先核验 breadcrumb 与同名概念，再提交")
+            continue
         key = (actual_facet, nid)
         if key in seen:
             continue
@@ -378,6 +418,7 @@ def _validate_candidate_bindings(
                 breadcrumb_path=str(node.get("breadcrumb_path") or ""),
                 confidence=conf,
                 binding_source="auto_attach",
+                review_reason=reason[:400],
             )
         )
     return valid, errors
@@ -409,6 +450,10 @@ def _commit_validated(
     meta["auto_attach_steps"] = step
     if rationale:
         meta["auto_attach_rationale"] = rationale[:400]
+    reviews = {b.node_id: b.review_reason for b in valid_bindings if b.review_reason}
+    if reviews:
+        # Audit trail: what the model claimed it checked for each anchor before committing.
+        meta["auto_attach_review"] = reviews
     enriched_session = session.model_copy(update={"metadata": meta})
     confirm_res = confirm_attach(
         ws,
@@ -582,6 +627,29 @@ def execute_auto_attach_step(
             read_calls.append(tc)
 
     if commit_call is not None:
+        # Phase guard: the automatically pre-warmed candidate pool must not be committed
+        # verbatim on the first turn. One analysis/drill-down turn has to happen first so
+        # the model actually compares breadcrumbs (and catches same-label homonyms).
+        if req.step == 1 and req.max_steps > 1:
+            hint = (
+                "初筛候选池只是检索起点，不得在第 1 步直接挂载：请先逐一核验拟挂载锚点的 "
+                "breadcrumb 与同名概念（必要时用 kos_list_children / kos_search_subtree / "
+                "kos_search_facet 下钻），再调用 kos_commit_attach，并为每个 binding 填写 reason。"
+            )
+            trace_events.append("初筛候选直接提交被退回（要求先做语义核验）")
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(commit_call.get("id") or f"call_commit_{req.step}"),
+                    "name": "kos_commit_attach",
+                    "content": json.dumps({"ok": False, "errors": [hint], "hint": hint}, ensure_ascii=False),
+                }
+            )
+            return AutoAttachStepResponse(
+                status="continue",
+                tool_messages=tool_messages,
+                trace_events=trace_events,
+            )
         fn = commit_call.get("function") or {}
         args = _parse_tool_args(fn.get("arguments") or commit_call.get("arguments"))
         raw_bindings = args.get("bindings") or []
@@ -650,6 +718,17 @@ def execute_auto_attach_step(
 
     raw_bindings, rationale = _extract_json_bindings_from_text(content)
     if raw_bindings:
+        if req.step == 1 and req.max_steps > 1:
+            hint = (
+                "初筛候选池只是检索起点，不得在第 1 步直接挂载：请先核验 breadcrumb 与同名概念"
+                "（必要时下钻），再输出带 reason 的绑定。"
+            )
+            trace_events.append("初筛候选（JSON 形式）直接提交被退回（要求先做语义核验）")
+            return AutoAttachStepResponse(
+                status="continue",
+                tool_messages=[{"role": "user", "content": hint}],
+                trace_events=trace_events,
+            )
         valid, errors = _validate_candidate_bindings(ws, raw_bindings)
         if valid:
             return _commit_validated(

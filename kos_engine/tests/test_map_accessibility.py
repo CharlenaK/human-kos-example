@@ -54,3 +54,41 @@ def test_web_sources_implement_keyboard_navigation() -> None:
     map_source = MAP_TS.read_text(encoding="utf-8")
     assert "panBy(dx: number, dy: number)" in map_source
     assert "zoomBy(factor: number)" in map_source
+
+
+@pytest.mark.skipif(not BUNDLE.is_file(), reason="built map bundle not found")
+def test_bundle_exposes_hud_collapse_control() -> None:
+    """The HUD covered a 2,199×514 viewport; a toggle next to the tabs now owns it."""
+    html = BUNDLE.read_text(encoding="utf-8")
+    assert 'id="hud-toggle-btn"' in html
+    assert 'aria-controls="facet-hud"' in html
+    assert 'id="facet-hud"' in html
+    assert 'id="ext-mount-label"' in html
+
+
+def test_web_sources_report_mounted_total_and_complete_collections() -> None:
+    main = MAIN_TS.read_text(encoding="utf-8")
+    # The badge must follow the live mount set, not the core file's own count.
+    assert "mounted_node_count" in main
+    assert "HUD_VISIBLE_KEY" in main  # collapse preference, storage-guarded
+
+    api_path = KOS_ENGINE_DIR / "web" / "src" / "api.ts"
+    api = api_path.read_text(encoding="utf-8")
+    assert "X-KOS-Total-Anchors" in api  # truncated list still reports the true total
+    assert "/v1/engine/rebind-core" in api
+
+    workbench_path = KOS_ENGINE_DIR / "web" / "src" / "workbenchView.ts"
+    workbench = workbench_path.read_text(encoding="utf-8")
+    assert "COLLECTIONS_PAGE" in workbench and "collectionsExpanded" in workbench
+    assert "共 ${cols.total} 个锚点" in workbench
+    assert "未挂载" in workbench  # anchors from detached packs are labelled, not hidden
+
+
+@pytest.mark.skipif(not BUNDLE.is_file(), reason="built map bundle not found")
+def test_bundle_exposes_core_rebind_control() -> None:
+    """The L1 core path is rebindable from /map without restarting the engine."""
+    html = BUNDLE.read_text(encoding="utf-8")
+    assert 'id="core-rebind-btn"' in html
+    assert 'id="core-rebind-popover"' in html
+    assert 'id="core-path-input"' in html
+    assert 'id="apply-core-rebind"' in html

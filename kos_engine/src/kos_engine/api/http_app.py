@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -27,6 +28,7 @@ from kos_engine.bridge.models import (
     AutoAttachStepRequest,
 )
 from kos_engine.bridge.serendipity import compute_topic_collections, generate_serendipity_briefing
+from kos_engine.config import save_engine_settings
 from kos_engine.core.models import (
     ALL_FACETS,
     FacetType,
@@ -38,8 +40,44 @@ from kos_engine.core.pack_labels import pack_display_names
 from kos_engine.core.workspace import KosWorkspace
 
 
+class _WorkspaceSlot:
+    """Mutable handle around the read-only L1 workspace so it can be rebound at runtime.
+
+    `create_app()` closes over this slot instead of the workspace itself: every route keeps
+    calling `workspace.<method>()` and always reaches the currently bound database. Swapping
+    is O(1); the previous handle is closed afterwards, so a request already in flight during a
+    user-initiated rebind may observe one closed-database error (the page reloads right after).
+    """
+
+    def __init__(self, workspace: KosWorkspace) -> None:
+        self._workspace = workspace
+        self._swap_lock = threading.Lock()
+
+    def get(self) -> KosWorkspace:
+        return self._workspace
+
+    def swap(self, new_workspace: KosWorkspace) -> KosWorkspace:
+        with self._swap_lock:
+            previous = self._workspace
+            self._workspace = new_workspace
+        return previous
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._workspace, name)
+
+
 class ExtensionRequest(BaseModel):
     pack_id: str
+
+
+class RebindCoreRequest(BaseModel):
+    core_path: str = Field(..., min_length=1, description="Absolute path to human_kos_core.sqlite")
+    ext_dir: Optional[str] = Field(
+        None,
+        description="Optional human_kos_ext directory; defaults to a sibling of the new core file",
+    )
+    allow_local_only: bool = Field(False, description="Explicitly allow local_only sources in the new core")
+    persist: bool = Field(True, description="Remember this path across engine restarts")
 
 
 class FacetSearchRequest(BaseModel):
@@ -168,18 +206,27 @@ def create_app(
     bridge_db: PersonalBridgeDB,
     *,
     static_map_dir: Optional[Path] = None,
+    settings_path: Optional[Path] = None,
 ) -> FastAPI:
+    # Routes below keep using the name `workspace`; the slot lets
+    # POST /v1/engine/rebind-core point them at another core database without rebuilding
+    # the FastAPI app or restarting the process.
+    workspace = _WorkspaceSlot(workspace)
     app = FastAPI(
         title="kos-engine Local API",
         version="0.1.0",
         description="Client-agnostic L2 Adapter Contract v1.0 HTTP/Viewport API and L3 DB III manager.",
     )
+    app.state.workspace_slot = workspace
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        # The collection list is capped for display; the untouched anchor count rides in a
+        # response header so clients can say "showing N of M" instead of hiding the rest.
+        expose_headers=["X-KOS-Total-Anchors"],
     )
 
     map_dir = static_map_dir or (Path(__file__).resolve().parent.parent / "static" / "map")
@@ -215,6 +262,77 @@ def create_app(
             "attached_extensions": {k: v.model_dump() for k, v in workspace.get_attached_packs().items()},
             # Pack ids are storage keys; every reader-facing surface renders these instead.
             "extension_labels": pack_display_names([*available, *workspace.get_attached_packs()]),
+            # The map's "rebind core" control pre-fills from these paths.
+            "core_path": str(workspace.core_path),
+            "ext_dir": str(workspace.ext_dir) if workspace.ext_dir else None,
+        }
+
+    @app.get("/v1/engine/workspace")
+    def api_engine_workspace() -> Dict[str, Any]:
+        current = workspace.get()
+        return {
+            "core_path": str(current.core_path),
+            "ext_dir": str(current.ext_dir) if current.ext_dir else None,
+            "active_packages": current.active_packages,
+            "settings_path": str(settings_path) if settings_path is not None else None,
+        }
+
+    @app.post("/v1/engine/rebind-core")
+    def api_rebind_core(req: RebindCoreRequest) -> Dict[str, Any]:
+        """Rebind DB II at runtime, optionally persisting the path for the next restart.
+
+        Validation is the same handshake used at startup (schema major, `local_only`
+        gate, real `kos_nodes` table), so a wrong or non-KOS sqlite is rejected without
+        disturbing the currently bound database.
+        """
+        candidate = Path(req.core_path).expanduser()
+        if not candidate.is_file():
+            raise HTTPException(status_code=400, detail=f"核心库文件不存在：{candidate}")
+        if candidate.suffix.lower() not in (".sqlite", ".db"):
+            raise HTTPException(status_code=400, detail="核心库必须是 .sqlite/.db 文件")
+
+        ext_candidate = (
+            Path(req.ext_dir).expanduser() if req.ext_dir else (candidate.parent / "human_kos_ext")
+        )
+        ext_dir = ext_candidate if ext_candidate.is_dir() else None
+        current = workspace.get()
+        try:
+            new_workspace = KosWorkspace.open_workspace(
+                candidate,
+                ext_dir,
+                model_dir=current.encoder.model_dir,
+                allow_local_only=req.allow_local_only,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无法打开核心库：{exc}") from exc
+
+        previous = workspace.swap(new_workspace)
+        try:
+            previous.close()
+        except Exception:
+            pass  # the new workspace is already live; a stale close failure is not fatal
+
+        persisted = False
+        persist_error: Optional[str] = None
+        if req.persist and settings_path is not None:
+            try:
+                save_engine_settings(
+                    settings_path,
+                    core_path=new_workspace.core_path,
+                    ext_dir=new_workspace.ext_dir,
+                )
+                persisted = True
+            except Exception as exc:
+                persist_error = str(exc)
+
+        meta = workspace.get_meta()
+        return {
+            "ok": True,
+            "core_path": str(new_workspace.core_path),
+            "ext_dir": str(new_workspace.ext_dir) if new_workspace.ext_dir else None,
+            "persisted": persisted,
+            "persist_error": persist_error,
+            "meta": meta.model_dump(),
         }
 
     @app.post("/v1/extensions/attach")
@@ -570,8 +688,13 @@ def create_app(
         return {"reclaimed": reclaimed, "bridge_stats": bridge_db.get_stats()}
 
     @app.get("/v1/bridge/collections")
-    def api_bridge_collections(limit: int = Query(20, ge=1, le=100)) -> List[Dict[str, Any]]:
-        return [c.model_dump() for c in compute_topic_collections(bridge_db, limit=limit)]
+    def api_bridge_collections(
+        response: Response,
+        limit: int = Query(20, ge=1, le=5000),
+    ) -> List[Dict[str, Any]]:
+        all_collections = compute_topic_collections(bridge_db, limit=None)
+        response.headers["X-KOS-Total-Anchors"] = str(len(all_collections))
+        return [c.model_dump() for c in all_collections[:limit]]
 
     @app.post("/v1/bridge/serendipity")
     def api_bridge_serendipity(req: SerendipityRequest) -> Dict[str, Any]:

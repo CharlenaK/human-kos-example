@@ -125,6 +125,9 @@ def test_attach_propose_confirm_decay_and_collections(ws: KosWorkspace, tmp_path
         collections = compute_topic_collections(db)
         assert len(collections) >= 1
         assert collections[0].session_count >= 1
+        # Regression: ACTIVITY / STANCE anchors used to be dropped from the collection
+        # list while remaining visible in the session ledger above it.
+        assert str(stance_row["node_id"]) in {c.anchor_node_id for c in collections}
 
         # Controlled Serendipity Briefing (deterministic, zero external LLM API)
         briefing = generate_serendipity_briefing(ws, db, max_hops=2, min_ic=1.5, top_k=6)
@@ -134,6 +137,57 @@ def test_attach_propose_confirm_decay_and_collections(ws: KosWorkspace, tmp_path
         assert all(len(it.evidence_paths) >= 1 for it in briefing.items)
         assert "# 受控漫游简报" in briefing.markdown
         assert db.get_stats()["briefings"] == 1
+    finally:
+        db.close()
+
+
+def test_topic_collections_cover_all_five_facets(ws: KosWorkspace, tmp_path: Path) -> None:
+    """Every mapped node is a collection anchor, across all five orthogonal facets.
+
+    The facets are views of one conversation, not a ranking: filtering ACTIVITY/STANCE
+    out of the collection list left a session showing `ACTIVITY: political ideologies`
+    with no matching row in the node overview above it. `limit=None` is the full ledger;
+    a display cap may only slice it.
+    """
+    db = PersonalBridgeDB(tmp_path / "personal_bridge_facets.sqlite")
+    try:
+        node_ids: dict[str, str] = {}
+        for facet in ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE"):
+            row = ws._con.execute(
+                "SELECT node_id FROM kos_nodes WHERE facet_type = ? AND is_root = 0 LIMIT 1",
+                (facet,),
+            ).fetchone()
+            assert row is not None, f"no root-free {facet} node in L1"
+            node_ids[facet] = str(row["node_id"])
+
+        res = confirm_attach(
+            ws,
+            db,
+            AttachConfirmRequest(
+                session=SessionInput(
+                    source_client="open_webui",
+                    external_session_id="owui-five-facets",
+                    title="五分面锚点全覆盖",
+                    content_text="检查专题集合是否覆盖五个正交分面。",
+                ),
+                bindings=[
+                    FacetBinding(facet_type=facet, node_id=node_id, confidence=0.9)
+                    for facet, node_id in node_ids.items()
+                ],
+            ),
+        )
+        assert len(res.applied_bindings) == 5
+
+        collections = compute_topic_collections(db, limit=None)
+        by_id = {c.anchor_node_id: c for c in collections}
+        assert set(by_id) == set(node_ids.values())
+        for facet, node_id in node_ids.items():
+            assert by_id[node_id].facet_type == facet
+
+        # The display cap slices the ledger; it never changes which anchors exist.
+        capped = compute_topic_collections(db, limit=2)
+        assert len(capped) == 2
+        assert {c.anchor_node_id for c in capped} <= set(by_id)
     finally:
         db.close()
 

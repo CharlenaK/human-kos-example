@@ -1,9 +1,9 @@
 """
 title: Human KOS Auto-Attach Action
 author: Human KOS Phase 3 Reference Adapter
-version: 0.2.0
+version: 0.2.1
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and compact StatusHistory UI.
+description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run.
 """
 
 from __future__ import annotations
@@ -17,6 +17,22 @@ from pydantic import BaseModel, Field
 
 _KOS_CMD_PREFIX_RE = re.compile(r"^/attach(?:-manual)?(?:\s|$)", re.IGNORECASE)
 _UNLISTED_CHAT_ID_PREFIXES = ("temporary:", "local:")
+
+# Every status this Action emits carries this flag, so the next run on the same message
+# can clear the previous trail instead of stacking a second copy of it below the first.
+# Open WebUI appends every `status` event to the message `statusHistory` and never
+# replaces one, so the replacement has to be done by the adapter itself.
+_KOS_STATUS_FLAG = "kos_auto_attach"
+# Entries written before the flag existed are still recognised, otherwise the trails
+# already accumulated in existing chats would survive the first run after the upgrade.
+_LEGACY_KOS_STATUS_PREFIXES: Tuple[str, ...] = (
+    "KOS 自主挂载",
+    "初筛完成：",
+    "单分面检索 ",
+    "逐层下钻 `",
+    "子树递归 `",
+    "已自动挂载",
+)
 
 # One-way projection from KOS 5 facets to Open WebUI native resource_tag names & palette.
 # Palette values come strictly from Open WebUI src/lib/utils/tags.ts::tagColors.
@@ -86,6 +102,110 @@ def _build_session_and_query(
         "turn_count": len(cleaned) or 1,
     }
     return session_payload, query_text
+
+
+async def _host_chat_title(chat_id: str) -> Optional[str]:
+    """Read the authoritative Open WebUI chat title, or return None when unavailable.
+
+    `body["metadata"]["title"]` is routinely absent in Action/Filter payloads, so DB III used
+    to store the first user message truncated to 60 chars as the session title — a truncated
+    prompt, not the conversation's title. The host's own `Chats` table is the only
+    authoritative source; temporary/incognito chats never have one, and every failure mode
+    falls back to the existing heuristic instead of breaking the mount.
+    """
+    if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return None
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        title = await Chats.get_chat_title_by_id(chat_id)
+    except Exception:
+        return None
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    return None
+
+
+async def _apply_host_chat_title(session_payload: Dict[str, Any], chat_id: str) -> None:
+    """Override the payload title with the host chat title when one exists."""
+    title = await _host_chat_title(chat_id)
+    if title and not _KOS_CMD_PREFIX_RE.match(title):
+        session_payload["title"] = title
+
+
+def _is_previous_kos_status(entry: Any) -> bool:
+    """True for a status entry this Action wrote on an earlier run (flagged or legacy)."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get(_KOS_STATUS_FLAG) is True:
+        return True
+    description = entry.get("description")
+    if not isinstance(description, str):
+        return False
+    return any(description.startswith(prefix) for prefix in _LEGACY_KOS_STATUS_PREFIXES)
+
+
+async def _clear_previous_kos_status(chat_id: str, message_id: str) -> int:
+    """Drop the status trail of previous runs from this message; return how many entries went.
+
+    Open WebUI only ever appends `status` events to `statusHistory`, so a re-run used to
+    leave the whole previous trail above the new one. Cleaning the row here keeps a single
+    trail on disk (the open tab is re-synced from this row by `_status_history_sync`),
+    and the whole thing degrades to a no-op when the host tables are unreachable.
+    """
+    if not chat_id or not message_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return 0
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
+        if not isinstance(message, dict):
+            return 0
+        history = message.get("statusHistory")
+        if not isinstance(history, list) or not history:
+            return 0
+        kept = [entry for entry in history if not _is_previous_kos_status(entry)]
+        removed = len(history) - len(kept)
+        if removed <= 0:
+            return 0
+        await Chats.upsert_message_to_chat_by_id_and_message_id(
+            chat_id, message_id, {"statusHistory": kept}
+        )
+        return removed
+    except Exception:
+        return 0
+
+
+async def _status_history_sync(
+    chat_id: str, message_id: str, body: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Action-result `messages` payload that replaces the tab local status trail with the stored one.
+
+    The host merges `messages[]` from an action response into its in-memory history before it
+    saves the chat, so a stale local copy cannot write the cleared entries back to the database.
+    """
+    if not chat_id or not message_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return {}
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
+    except Exception:
+        return {}
+    if not isinstance(message, dict):
+        return {}
+    history = message.get("statusHistory")
+    if not isinstance(history, list):
+        history = []
+    entry: Dict[str, Any] = {"id": message_id, "statusHistory": history}
+    # Echo the text the tab already has: the host merge marks a message as edited whenever
+    # the incoming entry carries no `content`, so a status-only update would stash the old
+    # text in `originalContent` on every run.
+    for item in (body or {}).get("messages") or []:
+        if isinstance(item, dict) and item.get("id") == message_id and isinstance(item.get("content"), str):
+            entry["content"] = item["content"]
+            break
+    return {"messages": [entry]}
 
 
 def _extract_assistant_message_from_owui_response(resp: Any) -> Dict[str, Any]:
@@ -404,7 +524,13 @@ class Action:
         done: bool = False,
     ) -> None:
         if emitter is not None:
-            await emitter({"type": "status", "data": {"description": description, "done": done}})
+            # The flag marks this entry as ours; the next run removes exactly these.
+            await emitter(
+                {
+                    "type": "status",
+                    "data": {"description": description, "done": done, _KOS_STATUS_FLAG: True},
+                }
+            )
 
     async def _emit_notification(
         self,
@@ -423,9 +549,37 @@ class Action:
         __request__: Any = None,
         __model__: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Run session-unrelated autonomous KOS mount: zero new bubbles, compact StatusHistory UI."""
+        """Run session-unrelated autonomous KOS mount: zero new bubbles, compact StatusHistory UI.
+
+        A repeated run on the same message replaces the previous status trail instead of
+        stacking below it: the stored trail is cleared before the run, and when anything was
+        cleared the response carries `messages[]` so the open tab also drops its stale copy
+        (the tab saves its in-memory history back to the database when the action returns).
+        """
+        chat_id = str(body.get("chat_id") or "").strip()
+        message_id = str(body.get("id") or "").strip()
+        cleared = await _clear_previous_kos_status(chat_id, message_id)
+
+        result = await self._run_attach(body, __user__, __event_emitter__, __request__, __model__)
+
+        if cleared and message_id:
+            sync = await _status_history_sync(chat_id, message_id, body)
+            if sync:
+                result = {**result, **sync}
+        return result
+
+    async def _run_attach(
+        self,
+        body: Dict[str, Any],
+        __user__: Optional[Dict[str, Any]] = None,
+        __event_emitter__: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        __request__: Any = None,
+        __model__: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         messages = body.get("messages") or []
         session_payload, query_text = _build_session_and_query(body, messages)
+        # The host chat title wins over the "first user message[:60]" fallback above.
+        await _apply_host_chat_title(session_payload, session_payload["external_session_id"])
         if not query_text:
             await self._emit_notification(__event_emitter__, "当前会话没有可供挂载的对话内容。", level="warning")
             return {"status": "empty", "message": "未找到可供挂载的对话内容。"}

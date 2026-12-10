@@ -516,6 +516,11 @@ body {
   border-bottom: 1px solid var(--kos-board);
 }
 
+/* The L1 rebind form carries absolute Windows paths; give it more room than search. */
+.kos-core-popover {
+  width: 560px;
+}
+
 .kos-search-results-body {
   overflow-y: auto;
   padding: 10px 12px;

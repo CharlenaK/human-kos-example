@@ -49,6 +49,10 @@ class FacetBinding(BaseModel):
     confidence: float = 1.0
     binding_source: Literal["user_attach", "auto_attach", "auto_propose", "import"] = "user_attach"
     attached_at: Optional[str] = None
+    # Auto-attach audit only: why this node's breadcrumb matches the conversation. Not a
+    # column of `bridge_mappings`; it is copied into the session metadata by the
+    # orchestrator so a mount can be reviewed afterwards (BUG-15).
+    review_reason: Optional[str] = None
 
 
 class AttachProposal(BaseModel):
@@ -151,6 +155,9 @@ class TopicCollection(BaseModel):
     anchor_node_id: str
     anchor_label: str
     facet_type: FacetType
+    # Pack that supplied the anchor (`core` for the embedded L1 subset). When it is not in
+    # the current mount set the anchor cannot be opened on the map — the UI says so.
+    pack_id: str = "core"
     session_count: int
     effective_activation: float
     session_uids: List[str] = Field(default_factory=list)

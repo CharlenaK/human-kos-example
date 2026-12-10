@@ -72,6 +72,32 @@ def test_meta_handshake_and_sha256(workspace: KosWorkspace) -> None:
     assert meta.sha256_verified is True
 
 
+def test_meta_mounted_node_count_follows_the_mount_set(workspace: KosWorkspace) -> None:
+    """`core_node_count` is one file's count; the map badge needs the mounted total.
+
+    Reporting 84,552 after ten packs are mounted reads as "nothing is loaded". The
+    handshake keeps `core_node_count` (core-only contract) and adds `mounted_node_count`
+    = core + attached standard packs, recomputed on every attach/detach.
+    """
+    core = workspace.get_meta().core_node_count
+    assert workspace.get_meta().mounted_node_count == core
+
+    available = set(workspace.list_available_extensions())
+    pack_id = next((p for p in ("iscedf", "edam", "compendium") if p in available), None)
+    if pack_id is None:
+        pytest.skip("no small extension pack available to mount")
+
+    info = workspace.attach_extension(pack_id)
+    try:
+        meta = workspace.get_meta()
+        assert pack_id in meta.active_packages
+        assert meta.mounted_node_count == core + info.node_count
+        assert meta.mounted_node_count > meta.core_node_count
+    finally:
+        workspace.detach_extension(pack_id)
+    assert workspace.get_meta().mounted_node_count == core
+
+
 def test_extension_labels_name_every_pack_for_a_reader() -> None:
     """Pack ids are storage keys; every reader-facing surface shows 【中文全称（英文缩写）】.
 

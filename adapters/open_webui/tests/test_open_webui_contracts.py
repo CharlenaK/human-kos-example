@@ -657,8 +657,18 @@ async def test_auto_attach_action_zero_bubble_and_status_history(tmp_path: Path)
                                 "arguments": json.dumps(
                                     {
                                         "bindings": [
-                                            {"facet_type": "PROCESS", "node_id": proc_node, "confidence": 0.94},
-                                            {"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.89},
+                                            {
+                                                "facet_type": "PROCESS",
+                                                "node_id": proc_node,
+                                                "confidence": 0.94,
+                                                "reason": "子树检索定位到机器学习过程，breadcrumb 与对话主题一致",
+                                            },
+                                            {
+                                                "facet_type": "STANCE",
+                                                "node_id": stance_node,
+                                                "confidence": 0.89,
+                                                "reason": "对话以协作推理展开，匹配该认知姿态",
+                                            },
                                         ],
                                         "rationale": "通过子树检索定位机器学习并绑定认知姿态",
                                     }
@@ -719,7 +729,29 @@ async def test_filter_autonomous_attach_b1_collapsible_and_history_stripping(tmp
             proc_node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
             stance_node = ws.get_taxonomy_atlas(facet="STANCE", include_l2=False).sections[0].roots[0].node_id
 
+            calls = {"n": 0}
+
             async def fake_host_llm(messages, tools):
+                calls["n"] += 1
+                # Phase 1 must be analysis/drill-down; a direct step-1 commit is rejected
+                # by the engine (BUG-15), so the fake model verifies before committing.
+                if calls["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_search_filter",
+                                "type": "function",
+                                "function": {
+                                    "name": "kos_search_facet",
+                                    "arguments": json.dumps(
+                                        {"query_text": "大语言模型上下文管理", "facet": "PROCESS", "mode": "bm25", "top_k": 3}
+                                    ),
+                                },
+                            }
+                        ],
+                    }
                 return {
                     "role": "assistant",
                     "content": "",
@@ -732,10 +764,20 @@ async def test_filter_autonomous_attach_b1_collapsible_and_history_stripping(tmp
                                 "arguments": json.dumps(
                                     {
                                         "bindings": [
-                                            {"facet_type": "PROCESS", "node_id": proc_node.node_id, "confidence": 0.92},
-                                            {"facet_type": "STANCE", "node_id": stance_node, "confidence": 0.88},
+                                            {
+                                                "facet_type": "PROCESS",
+                                                "node_id": proc_node.node_id,
+                                                "confidence": 0.92,
+                                                "reason": "单分面检索核验了 LLM 上下文管理过程，breadcrumb 与对话一致",
+                                            },
+                                            {
+                                                "facet_type": "STANCE",
+                                                "node_id": stance_node,
+                                                "confidence": 0.88,
+                                                "reason": "对话为解释性讨论，匹配该认知姿态",
+                                            },
                                         ],
-                                        "rationale": "自主识别 LLM 讨论并直接挂载",
+                                        "rationale": "核验后自主挂载 LLM 讨论锚点",
                                     }
                                 ),
                             },
@@ -964,3 +1006,384 @@ async def test_owui_native_tag_projection_and_title_badge(monkeypatch: pytest.Mo
     )
     assert proj_off["skipped_reason"] == "disabled"
     assert events == []
+
+
+
+@pytest.mark.asyncio
+async def test_owui_attach_uses_host_chat_title_not_truncated_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-14: DB III stores the chat title, not the first user message truncated to 60 chars.
+
+    `body["metadata"]["title"]` is absent in real Action/Filter payloads, so the old
+    fallback recorded a sliced prompt as the session name. The host `Chats` table is the
+    authoritative source; temporary chats and lookup failures keep the old fallback.
+    """
+    import sys
+    import types
+
+    action_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action_title"
+    )
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_title"
+    )
+
+    host = _FakeOwuiHost(initial_titles={"chat-title-1": "Bangumi 书籍排行分析"})
+    owui_pkg = types.ModuleType("open_webui")
+    models_pkg = types.ModuleType("open_webui.models")
+    chats_mod = types.ModuleType("open_webui.models.chats")
+    chats_mod.Chats = host
+    monkeypatch.setitem(sys.modules, "open_webui", owui_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
+
+    truncated_prompt = "Bangumi作为华语圈资深动画宅的集散地，其动画排行榜的含金量在全球同类排行榜都可以算得上是前列。那么，在书籍领域，B"
+
+    action_payload = {
+        "source_client": "open_webui",
+        "external_session_id": "chat-title-1",
+        "title": truncated_prompt,
+    }
+    await action_mod._apply_host_chat_title(action_payload, "chat-title-1")
+    assert action_payload["title"] == "Bangumi 书籍排行分析"
+
+    filter_payload = {
+        "source_client": "open_webui",
+        "external_session_id": "chat-title-1",
+        "title": truncated_prompt,
+    }
+    await filter_mod._apply_host_chat_title(filter_payload, "chat-title-1")
+    assert filter_payload["title"] == "Bangumi 书籍排行分析"
+
+    # A chat without a host row (unsaved) or an incognito id keeps the heuristic title.
+    fallback = {"title": "回退标题"}
+    await action_mod._apply_host_chat_title(fallback, "chat-missing")
+    assert fallback["title"] == "回退标题"
+    await action_mod._apply_host_chat_title(fallback, "temporary:session-a:1111")
+    assert fallback["title"] == "回退标题"
+
+    # A host title that is itself a KOS command must not become a session name.
+    host.titles["chat-command"] = "/attach 知识图谱"
+    command_payload = {"title": "回退标题"}
+    await action_mod._apply_host_chat_title(command_payload, "chat-command")
+    assert command_payload["title"] == "回退标题"
+
+class _FakeOwuiChatsWithStatus(_FakeOwuiHost):
+    """Host stand-in that also stores one chat_message row per (chat, message) pair."""
+
+    def __init__(self, initial_messages=None) -> None:
+        super().__init__()
+        self.messages = {
+            chat_id: {message_id: dict(message) for message_id, message in rows.items()}
+            for chat_id, rows in (initial_messages or {}).items()
+        }
+
+    async def get_message_by_id_and_message_id(self, chat_id: str, message_id: str):
+        return self.messages.get(chat_id, {}).get(message_id)
+
+    async def upsert_message_to_chat_by_id_and_message_id(self, chat_id: str, message_id: str, patch):
+        row = self.messages.setdefault(chat_id, {}).setdefault(message_id, {"id": message_id})
+        row.update(patch)
+        return {"id": chat_id}
+
+
+class _FakeOwuiRevokeHost:
+    """Host stand-in for Tags / Chats / ChatMessages with Open WebUI tag-refcount semantics."""
+
+    def __init__(self) -> None:
+        self.tags = {
+            "chat-1": ["my-manual-tag", "域·Knowledge_graph", "姿·学习探索"],
+            "chat-2": ["姿·学习探索"],
+        }
+        # How many resources carry each tag name, across the whole workspace.
+        self.tag_usage = {"my-manual-tag": 1, "域·Knowledge_graph": 1, "姿·学习探索": 2}
+        self.titles = {"chat-1": "✦ 知识图谱与语义网", "chat-2": "另一个会话"}
+        self.messages = {
+            "chat-1": {
+                "m-1": {
+                    "id": "m-1",
+                    "statusHistory": [
+                        {"description": "KOS 自主挂载：正在预热五维候选与分类目录骨架…", "done": False},
+                        {"description": "已自动挂载至 Human KOS（4 维 · 7 锚点）", "done": True},
+                        {"description": "转写完成（3 段）", "done": True, "hidden": True},
+                    ],
+                }
+            }
+        }
+
+    async def get_tags_by_resource(self, resource_type: str, resource_id: str):
+        return [_FakeOwuiTag(name) for name in self.tags.get(resource_id, [])]
+
+    async def set_resource_tags(self, resource_type: str, resource_id: str, names, user_id: str):
+        old = list(self.tags.get(resource_id, []))
+        self.tags[resource_id] = list(names)
+        for name in old:
+            if name in self.tags[resource_id]:
+                continue
+            self.tag_usage[name] = self.tag_usage.get(name, 1) - 1
+            if self.tag_usage[name] <= 0:
+                del self.tag_usage[name]
+
+    async def get_tags_by_resources(self, resource_type: str, resource_ids):
+        return {rid: [{"name": name} for name in self.tags.get(rid, [])] for rid in resource_ids}
+
+    async def get_chat_title_by_id(self, chat_id: str):
+        return self.titles.get(chat_id)
+
+    async def update_chat_title_by_id(self, chat_id: str, title: str):
+        self.titles[chat_id] = title
+        return {"id": chat_id, "title": title}
+
+    async def get_messages_map_by_chat_id(self, chat_id: str, db=None):
+        rows = self.messages.get(chat_id)
+        return {mid: dict(message) for mid, message in rows.items()} if rows else None
+
+    async def upsert_message_to_chat_by_id_and_message_id(self, chat_id: str, message_id: str, patch):
+        row = self.messages.setdefault(chat_id, {}).setdefault(message_id, {"id": message_id})
+        row.update(patch)
+        return {"id": chat_id}
+
+
+def _install_revoke_host(monkeypatch: pytest.MonkeyPatch, host: _FakeOwuiRevokeHost):
+    import sys
+    import types
+
+    owui_pkg = types.ModuleType("open_webui")
+    models_pkg = types.ModuleType("open_webui.models")
+    chats_mod = types.ModuleType("open_webui.models.chats")
+    tags_mod = types.ModuleType("open_webui.models.tags")
+    messages_mod = types.ModuleType("open_webui.models.chat_messages")
+    chats_mod.Chats = host
+    tags_mod.Tags = host
+    messages_mod.ChatMessages = host
+    monkeypatch.setitem(sys.modules, "open_webui", owui_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
+    monkeypatch.setitem(sys.modules, "open_webui.models.tags", tags_mod)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chat_messages", messages_mod)
+
+
+@pytest.mark.asyncio
+async def test_revoke_projection_keeps_shared_tags_and_collapses_trail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-18 (B): revoking clears KOS tags/trail but keeps labels other sessions still use."""
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_revoke"
+    )
+    host = _FakeOwuiRevokeHost()
+    _install_revoke_host(monkeypatch, host)
+    events = []
+
+    async def emitter(ev):
+        events.append(ev)
+
+    summary = await filter_mod._revoke_kos_projection(
+        "chat-1", {"id": "user-1"}, "已撤销该会话的 KOS 挂载（回收 7 条映射）", emitter
+    )
+
+    # This chat keeps only the tag the user added; the shared label stays for the other chat.
+    assert host.tags["chat-1"] == ["my-manual-tag"]
+    assert host.tags["chat-2"] == ["姿·学习探索"]
+    assert "域·Knowledge_graph" not in host.tag_usage
+    assert host.tag_usage["姿·学习探索"] == 1
+    assert summary["tags_removed"] == ["域·Knowledge_graph", "姿·学习探索"]
+    assert summary["trail_messages"] == 1
+
+    # The whole mount trail collapses to a single revocation line, unrelated entries stay.
+    trail = host.messages["chat-1"]["m-1"]["statusHistory"]
+    assert [entry["description"] for entry in trail] == [
+        "转写完成（3 段）",
+        "已撤销该会话的 KOS 挂载（回收 7 条映射）",
+    ]
+    assert trail[-1][filter_mod._KOS_STATUS_FLAG] is True
+
+    # Optional title badge is part of the projection and goes away with it.
+    assert host.titles["chat-1"] == "知识图谱与语义网"
+    assert summary["title_unbadged"] is True
+    kinds = [event["type"] for event in events]
+    assert "chat:tags" in kinds and "chat:title" in kinds
+
+
+@pytest.mark.asyncio
+async def test_attach_detach_command_deletes_session_and_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/attach detach` revokes the mount (B): DB III row plus tags and trail, reported as plugin output."""
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_detach"
+    )
+    host = _FakeOwuiRevokeHost()
+    _install_revoke_host(monkeypatch, host)
+    filt = filter_mod.Filter()
+    calls = []
+
+    async def fake_request(method, path, **kwargs):
+        calls.append((method, path, (kwargs.get("params") or {})))
+        return {
+            "deleted": True,
+            "session_uid": "sess_test",
+            "source_client": "open_webui",
+            "external_session_id": "chat-1",
+            "mappings_removed": 7,
+            "activation_reclaimed": 0,
+        }
+
+    monkeypatch.setattr(filt, "_request_json", fake_request)
+    events = []
+
+    async def emitter(ev):
+        events.append(ev)
+
+    messages = [{"role": "user", "content": "/attach detach"}]
+    assert filter_mod._ATTACH_DETACH_RE.match("/attach detach")
+    await filt._handle_detach(emitter, messages, "chat-1", {"id": "user-1"})
+
+    assert calls[0][0] == "DELETE"
+    assert calls[0][1] == "/v1/bridge/sessions/by-external"
+    assert calls[0][2]["external_session_id"] == "chat-1"
+    assert host.tags["chat-1"] == ["my-manual-tag"]
+    assert host.tag_usage["姿·学习探索"] == 1
+    last = host.messages["chat-1"]["m-1"]["statusHistory"][-1]["description"]
+    assert last == "已撤销该会话的 KOS 挂载（回收 7 条映射）"
+    assert "已撤销该会话的 KOS 挂载" in messages[0]["content"]
+    assert "回收 7 条映射" in messages[0]["content"]
+    assert any(event["type"] == "status" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_self_heal_revokes_projection_when_session_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mount deleted outside Open WebUI is cleaned on the next turn in that chat."""
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_heal"
+    )
+    host = _FakeOwuiRevokeHost()
+    _install_revoke_host(monkeypatch, host)
+    filt = filter_mod.Filter()
+
+    async def fake_request(method, path, **kwargs):
+        # The engine knows nothing about chat-1 any more.
+        return [{"session_uid": "sess_other", "external_session_id": "chat-2"}]
+
+    monkeypatch.setattr(filt, "_request_json", fake_request)
+    cleaned = await filt._self_heal_projection("chat-1", {"id": "user-1"}, None)
+    assert cleaned == 1
+    assert host.tags["chat-1"] == ["my-manual-tag"]
+    assert host.tag_usage["姿·学习探索"] == 1
+    assert host.messages["chat-1"]["m-1"]["statusHistory"][-1]["description"] == "已撤销该会话的 KOS 挂载"
+
+    # A chat the engine still reports as mounted is left alone.
+    host.tags["chat-3"] = ["域·Semantic_Web"]
+    host.tag_usage["域·Semantic_Web"] = 1
+
+    async def fake_request_mounted(method, path, **kwargs):
+        return [
+            {"session_uid": "sess_a", "external_session_id": "chat-2"},
+            {"session_uid": "sess_b", "external_session_id": "chat-3"},
+        ]
+
+    monkeypatch.setattr(filt, "_request_json", fake_request_mounted)
+    assert await filt._self_heal_projection("chat-3", {"id": "user-1"}, None) == 0
+    assert host.tags["chat-3"] == ["域·Semantic_Web"]
+
+
+@pytest.mark.asyncio
+async def test_auto_attach_rerun_replaces_its_own_status_trail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BUG-17: a repeated auto-attach replaces the previous StatusHistory trail instead of stacking.
+
+    Open WebUI only appends `status` events to the message trail, so before this fix every
+    re-run left the whole previous run above the new one. The Action now clears its own
+    entries up front and hands the cleaned trail back through `messages[]`, which the host
+    merges into its in-memory history before it saves the chat.
+    """
+    import sys
+    import types
+
+    action_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action_status"
+    )
+    legacy_trail = [
+        {"description": "KOS 自主挂载：正在预热五维候选与分类目录骨架…", "done": False},
+        {"description": "初筛完成：5 分面 30 个候选 + 14 个分类目录骨架（hybrid）", "done": False},
+        {"description": "单分面检索 DOMAIN「manga comics anime fando」→ 10 项", "done": False},
+        {"description": "已自动挂载至 Human KOS（5 维 · 10 锚点）：DOMAIN:Comics", "done": True},
+    ]
+    foreign = {"description": "转写完成（3 段）", "done": True, "hidden": True}
+    host = _FakeOwuiChatsWithStatus(
+        {
+            "chat-1": {
+                "msg-1": {
+                    "id": "msg-1",
+                    "role": "assistant",
+                    "content": "已完成 Bangumi 书籍排行分析。",
+                    "statusHistory": [*legacy_trail, foreign],
+                }
+            }
+        }
+    )
+    owui_pkg = types.ModuleType("open_webui")
+    models_pkg = types.ModuleType("open_webui.models")
+    chats_mod = types.ModuleType("open_webui.models.chats")
+    chats_mod.Chats = host
+    monkeypatch.setitem(sys.modules, "open_webui", owui_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
+
+    events = []
+
+    async def emitter(ev):
+        events.append(ev)
+        if ev["type"] == "status":
+            # Persist exactly like the host emitter: append to the stored trail.
+            host.messages["chat-1"]["msg-1"]["statusHistory"].append(ev["data"])
+
+    act = action_mod.Action()
+
+    async def fake_runner(body, __user__, __event_emitter__, __request__, __model__):
+        await act._emit_status(__event_emitter__, "KOS 自主挂载：正在预热五维候选与分类目录骨架…", done=False)
+        await act._emit_status(__event_emitter__, "已自动挂载至 Human KOS（4 维 · 7 锚点）：DOMAIN:Folklore", done=True)
+        return {"status": "committed", "applied_count": 7}
+
+    monkeypatch.setattr(act, "_run_attach", fake_runner)
+    payload = {
+        "chat_id": "chat-1",
+        "id": "msg-1",
+        "messages": [
+            {"id": "user-1", "role": "user", "content": "聊聊骑士救公主这个母题。"},
+            {"id": "msg-1", "role": "assistant", "content": "已完成 Bangumi 书籍排行分析。"},
+        ],
+    }
+
+    res = await act.action(payload, __event_emitter__=emitter)
+    stored = host.messages["chat-1"]["msg-1"]["statusHistory"]
+
+    # The four legacy entries are gone, the unrelated one survives, the new run is flagged.
+    assert [entry["description"] for entry in stored] == [
+        foreign["description"],
+        "KOS 自主挂载：正在预热五维候选与分类目录骨架…",
+        "已自动挂载至 Human KOS（4 维 · 7 锚点）：DOMAIN:Folklore",
+    ]
+    assert all(entry.get(action_mod._KOS_STATUS_FLAG) is True for entry in stored[1:])
+    assert foreign in stored
+
+    # The response carries the cleaned trail so the tab cannot save the stale copy back,
+    # and echoes the text the tab already has so the merge is not recorded as an edit.
+    assert res["messages"] == [
+        {"id": "msg-1", "content": "已完成 Bangumi 书籍排行分析。", "statusHistory": stored},
+    ]
+
+    # A third run replaces the second one instead of growing the trail.
+    events.clear()
+    res2 = await act.action(payload, __event_emitter__=emitter)
+    stored2 = host.messages["chat-1"]["msg-1"]["statusHistory"]
+    assert len(stored2) == len(stored) == 3
+    assert res2["messages"][0]["statusHistory"] == stored2
+
+    # Incognito chats and payloads without a message id never touch host tables.
+    assert await action_mod._clear_previous_kos_status("temporary:session:1", "msg-1") == 0
+    assert await action_mod._clear_previous_kos_status("chat-1", "") == 0
+    assert await action_mod._status_history_sync("temporary:session:1", "msg-1") == {}
+

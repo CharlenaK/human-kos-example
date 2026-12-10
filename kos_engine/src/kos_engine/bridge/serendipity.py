@@ -21,11 +21,25 @@ from kos_engine.bridge.models import (
     SerendipityItem,
     TopicCollection,
 )
+from kos_engine.core.models import ALL_FACETS
 from kos_engine.core.workspace import KosWorkspace
 
 
-def compute_topic_collections(bridge_db: PersonalBridgeDB, limit: int = 20) -> List[TopicCollection]:
-    """Dynamically aggregate sessions into Named Topic Collections by shared KOS anchor nodes."""
+def compute_topic_collections(
+    bridge_db: PersonalBridgeDB, limit: Optional[int] = 20
+) -> List[TopicCollection]:
+    """Dynamically aggregate sessions into Named Topic Collections by shared KOS anchor nodes.
+
+    Every mapped node is an anchor, from all five orthogonal facets. An earlier version
+    only promoted `DOMAIN` / `PROCESS` / `ARTIFACT` and silently dropped every `ACTIVITY`
+    and `STANCE` binding: those nodes were visible in the session ledger but had no row in
+    the collection list above it, so a session could show `ACTIVITY: political ideologies`
+    while the "node overview" showed no such node. The facets are orthogonal *views* of the
+    same conversation, not a ranking, so none of them is a second-class anchor.
+
+    `limit=None` returns every anchor; callers that need a display cap slice the list and
+    report the untouched total, so truncation is never silent.
+    """
     sessions = bridge_db.list_sessions(limit=500)
     activations = {a.node_id: a for a in bridge_db.list_activations(limit=1000)}
 
@@ -33,13 +47,13 @@ def compute_topic_collections(bridge_db: PersonalBridgeDB, limit: int = 20) -> L
     anchor_meta: Dict[str, tuple] = {}
     for sess in sessions:
         for m in sess.mappings:
-            if m.facet_type in ("DOMAIN", "PROCESS", "ARTIFACT"):
+            if m.facet_type in ALL_FACETS:
                 by_anchor[m.node_id].append(sess)
-                anchor_meta[m.node_id] = (m.canonical_label or m.node_id, m.facet_type)
+                anchor_meta[m.node_id] = (m.canonical_label or m.node_id, m.facet_type, m.pack_id)
 
     collections_out: List[TopicCollection] = []
     for node_id, sess_list in by_anchor.items():
-        label, facet_type = anchor_meta[node_id]
+        label, facet_type, pack_id = anchor_meta[node_id]
         cooccur: Dict[str, List[str]] = collections.defaultdict(list)
         for sess in sess_list:
             for m in sess.mappings:
@@ -54,6 +68,7 @@ def compute_topic_collections(bridge_db: PersonalBridgeDB, limit: int = 20) -> L
                 anchor_node_id=node_id,
                 anchor_label=label,
                 facet_type=facet_type,
+                pack_id=pack_id,
                 session_count=len(sess_list),
                 effective_activation=act.effective_activation if act else 0.0,
                 session_uids=[s.session_uid for s in sess_list],
@@ -61,8 +76,14 @@ def compute_topic_collections(bridge_db: PersonalBridgeDB, limit: int = 20) -> L
             )
         )
 
-    collections_out.sort(key=lambda c: (c.session_count, c.effective_activation), reverse=True)
-    return collections_out[:limit]
+    # Shared anchors first, then the liveliest; the facet/label tiebreakers keep the
+    # ordering stable across runs instead of depending on dict insertion order.
+    collections_out.sort(
+        key=lambda c: (-c.session_count, -c.effective_activation, c.facet_type, c.anchor_label)
+    )
+    if limit is None:
+        return collections_out
+    return collections_out[: max(0, int(limit))]
 
 
 def generate_serendipity_briefing(

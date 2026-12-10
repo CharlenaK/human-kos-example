@@ -82,6 +82,43 @@ async function bootstrap(): Promise<void> {
       liveStatusEl.textContent = message;
     }, 30);
   }
+  // The top-left HUD holds every map control and, on a short viewport, covered most of
+  // the canvas. A button to the right of the view tabs now owns its visibility. The
+  // preference survives reloads when storage is usable — the Open WebUI MCP-App iframe
+  // has no `allow-same-origin`, so `localStorage` can throw and must never break the map.
+  const HUD_VISIBLE_KEY = "kos.hud.visible";
+  const hudEl = document.getElementById("facet-hud") as HTMLElement | null;
+  const hudToggleBtn = document.getElementById("hud-toggle-btn") as HTMLButtonElement | null;
+
+  function readHudVisible(): boolean {
+    try {
+      return window.localStorage.getItem(HUD_VISIBLE_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  }
+
+  function setHudVisible(visible: boolean, persist = true): void {
+    if (!hudEl || !hudToggleBtn) return;
+    hudEl.classList.toggle("is-hidden", !visible);
+    // The label states the next action, not the current state: "收起面板" while open.
+    hudToggleBtn.textContent = visible ? "收起面板" : "展开面板";
+    hudToggleBtn.setAttribute("aria-expanded", String(visible));
+    if (!persist) return;
+    try {
+      window.localStorage.setItem(HUD_VISIBLE_KEY, visible ? "1" : "0");
+    } catch {
+      /* sandboxed iframe: the preference simply stays per session */
+    }
+  }
+
+  hudToggleBtn?.addEventListener("click", () => {
+    const willShow = hudEl?.classList.contains("is-hidden") ?? true;
+    setHudVisible(willShow);
+    announce(willShow ? "分面与视口控制面板已展开" : "分面与视口控制面板已收起");
+  });
+  setHudVisible(readHudVisible(), false);
+
   const voronoiCanvas = document.getElementById("voronoi-canvas") as HTMLCanvasElement;
   const labelCanvas = document.getElementById("label-canvas") as HTMLCanvasElement;
   const counterEl = document.getElementById("viewport-counter") as HTMLElement;
@@ -153,6 +190,8 @@ async function bootstrap(): Promise<void> {
     }
     document.getElementById("view-map")?.classList.toggle("is-active", tabName === "map");
     document.getElementById("view-workbench")?.classList.toggle("is-active", tabName === "workbench");
+    // The toggle belongs to the map HUD; on the workbench tab there is nothing to toggle.
+    hudToggleBtn?.classList.toggle("is-hidden", tabName !== "map");
     if (tabName === "map") {
       window.requestAnimationFrame(() => map.refreshTheme());
     } else if (tabName === "workbench") {
@@ -276,6 +315,8 @@ async function bootstrap(): Promise<void> {
   const extBar = document.getElementById("ext-pack-bar");
   const extAnchor = document.getElementById("btn-reset-camera");
   type MetaPayload = Awaited<ReturnType<typeof kosApi.getMeta>>;
+  // Latest `/v1/meta` payload; the rebind form pre-fills the current core/ext paths from it.
+  let lastMeta: MetaPayload | null = null;
 
   // Pack ids (`aat`, `cn_rel`) are storage keys, not names a reader can interpret.
   // The engine ships `pack_id -> 【中文全称（英文缩写）】`; fall back to the raw id only
@@ -283,6 +324,32 @@ async function bootstrap(): Promise<void> {
   // silently misnamed.
   function packLabel(meta: MetaPayload, packId: string): string {
     return meta.extension_labels?.[packId] || packId;
+  }
+
+  // "L1 v1.0.0 · 84,552 节点" used to be the core file's count forever: mounting all ten
+  // packs left the badge untouched, so it read as "nothing is loaded". The badge now
+  // reports core + every attached *standard* pack (the engine computes it over the live
+  // mount set), and the tooltip keeps the split — including `cn_rel` alias rows, which are
+  // searchable strings rather than concept nodes and so must not inflate the headline.
+  function renderMetaBadge(meta: MetaPayload): void {
+    const badge = document.getElementById("meta-badge");
+    if (!badge) return;
+    const core = meta.meta.core_node_count;
+    const mounted = meta.meta.mounted_node_count ?? core;
+    const alias = meta.meta.mounted_alias_count ?? 0;
+    const packCount = Object.keys(meta.attached_extensions || {}).length;
+
+    badge.textContent = `L1 v${meta.meta.schema_version} · ${mounted.toLocaleString()} 节点`;
+    const parts = [`核心库 ${core.toLocaleString()} 节点`];
+    if (packCount > 0) {
+      parts.push(
+        `已挂载 ${packCount}/${(meta.available_extensions || []).length} 个扩展包（+${Math.max(0, mounted - core).toLocaleString()} 节点）`,
+      );
+      if (alias > 0) parts.push(`另有 ${alias.toLocaleString()} 条概念网别名，仅用于别名桥接检索`);
+    } else {
+      parts.push("未挂载扩展包");
+    }
+    badge.title = parts.join(" · ");
   }
 
   // The ShareAlike attribution notice is a STANDING row, never an append-only
@@ -322,6 +389,8 @@ async function bootstrap(): Promise<void> {
   }
 
   function renderExtensionBar(meta: MetaPayload): void {
+    lastMeta = meta;
+    renderMetaBadge(meta);
     renderShareAlikeMountNotice(meta);
     // FEAT-16: the viewport and partition layers follow the mounted pack set.
     map.setMountedPacks(Object.keys(meta.attached_extensions || {}));
@@ -330,6 +399,11 @@ async function bootstrap(): Promise<void> {
       stale.remove();
     }
     const packs = meta.available_extensions || [];
+    const attachedCount = Object.keys(meta.attached_extensions || {}).length;
+    const mountLabel = document.getElementById("ext-mount-label");
+    if (mountLabel) {
+      mountLabel.textContent = packs.length > 0 ? `按需挂载 · 已挂 ${attachedCount}/${packs.length}` : "按需挂载";
+    }
     if (packs.length === 0) {
       const hint = document.createElement("span");
       hint.className = "kos-label-micro";
@@ -344,8 +418,11 @@ async function bootstrap(): Promise<void> {
       btn.type = "button";
       btn.className = "kos-chip-sm";
       btn.dataset.ext = packId;
-      btn.textContent = attached?.share_alike ? `${label} · SA` : label;
+      // A mounted pack must be readable at a glance; active chips also get a check mark
+      // so "listed" (available) is never mistaken for "loaded" (attached).
+      btn.textContent = `${attached ? "✓ " : ""}${label}${attached?.share_alike ? " · SA" : ""}`;
       btn.title = packId;
+      btn.setAttribute("aria-pressed", String(Boolean(attached)));
       if (attached) btn.classList.add("is-active");
       btn.addEventListener("click", async () => {
         const mounted = btn.classList.contains("is-active");
@@ -380,6 +457,66 @@ async function bootstrap(): Promise<void> {
   const searchBody = document.getElementById("search-results-body") as HTMLElement;
 
   document.getElementById("close-search-popover")?.addEventListener("click", () => closeSearchPopover());
+
+  // ---- L1 core rebind: point the running engine at another human_kos_core.sqlite ----
+  const coreRebindBtn = document.getElementById("core-rebind-btn") as HTMLButtonElement | null;
+  const coreRebindPopover = document.getElementById("core-rebind-popover") as HTMLElement | null;
+  const coreCurrentPath = document.getElementById("core-current-path") as HTMLElement | null;
+  const corePathInput = document.getElementById("core-path-input") as HTMLInputElement | null;
+  const coreExtInput = document.getElementById("core-ext-input") as HTMLInputElement | null;
+  const coreAllowLocalOnly = document.getElementById("core-allow-local-only") as HTMLInputElement | null;
+  const coreRebindError = document.getElementById("core-rebind-error") as HTMLElement | null;
+  const applyCoreRebindBtn = document.getElementById("apply-core-rebind") as HTMLButtonElement | null;
+
+  function openCoreRebind(): void {
+    if (!coreRebindPopover) return;
+    activateTab("map");
+    closeSearchPopover();
+    const corePath = lastMeta?.core_path || "";
+    if (coreCurrentPath) coreCurrentPath.textContent = corePath || "未知（服务端未返回路径）";
+    if (corePathInput) corePathInput.value = corePath;
+    if (coreExtInput) coreExtInput.value = lastMeta?.ext_dir || "";
+    if (coreRebindError) coreRebindError.textContent = "";
+    coreRebindPopover.classList.remove("is-hidden");
+    corePathInput?.focus();
+    corePathInput?.select();
+  }
+
+  function closeCoreRebind(): void {
+    if (!coreRebindPopover || coreRebindPopover.classList.contains("is-hidden")) return;
+    coreRebindPopover.classList.add("is-hidden");
+    coreRebindBtn?.focus();
+  }
+
+  coreRebindBtn?.addEventListener("click", openCoreRebind);
+  document.getElementById("close-core-rebind-popover")?.addEventListener("click", closeCoreRebind);
+
+  applyCoreRebindBtn?.addEventListener("click", async () => {
+    if (!corePathInput) return;
+    const path = corePathInput.value.trim();
+    if (!path) {
+      if (coreRebindError) coreRebindError.textContent = "请填写核心库的绝对路径。";
+      return;
+    }
+    applyCoreRebindBtn.disabled = true;
+    if (coreRebindError) coreRebindError.textContent = "正在打开并校验核心库…";
+    try {
+      const res = await kosApi.rebindCore({
+        core_path: path,
+        ext_dir: coreExtInput?.value.trim() || null,
+        allow_local_only: coreAllowLocalOnly?.checked ?? false,
+      });
+      if (coreRebindError) {
+        coreRebindError.textContent = res.persisted
+          ? `已绑定 ${res.core_path}（重启后保持），正在重新加载…`
+          : `已绑定 ${res.core_path}（未能持久化：${res.persist_error || "未知原因"}），正在重新加载…`;
+      }
+      window.location.reload();
+    } catch (err) {
+      applyCoreRebindBtn.disabled = false;
+      if (coreRebindError) coreRebindError.textContent = `绑定失败：${String(err)}`;
+    }
+  });
 
   searchForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -571,6 +708,10 @@ async function bootstrap(): Promise<void> {
       closeSearchPopover();
       return;
     }
+    if (coreRebindPopover && !coreRebindPopover.classList.contains("is-hidden")) {
+      closeCoreRebind();
+      return;
+    }
     closeDrawer();
   });
 
@@ -638,10 +779,6 @@ async function bootstrap(): Promise<void> {
   // Meta handshake + initial map render
   try {
     const meta = await kosApi.getMeta();
-    const badge = document.getElementById("meta-badge");
-    if (badge) {
-      badge.textContent = `L1 v${meta.meta.schema_version} · ${meta.meta.core_node_count.toLocaleString()} 节点`;
-    }
     renderExtensionBar(meta);
   } catch {
     showToast("连接 kos-engine API 失败，请确认本地服务已启动。");
