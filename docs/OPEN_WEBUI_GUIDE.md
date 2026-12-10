@@ -169,7 +169,7 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面四个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
 
 - `adapters/open_webui/functions/kos_auto_attach_action.py`（**主力零气泡自主挂载 Action**）
-- `adapters/open_webui/functions/kos_attach_filter.py`（`/attach` 自主挂载、`/attach-manual` 备用、`/attach gc` 与上下文剥离 Filter）
+- `adapters/open_webui/functions/kos_attach_filter.py`（`/attach` 自主挂载、`/attach-manual` 备用、`/attach detach` 撤销挂载、`/attach gc` 与上下文剥离 Filter）
 - `adapters/open_webui/functions/kos_explore_action.py`（沿边拓扑探索 Action）
 - `adapters/open_webui/functions/kos_chat_delete_sync.py`（删除同步 Event）
 
@@ -206,7 +206,8 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 保存后，有两种挂载方式（均复用 Open WebUI 当前模型，**无需额外 API Key**，且均不污染后续对话上下文）：
 
 1. **推荐：一键零气泡自主挂载（Action）**  
-   正常对话后，直接点击助手回复下方的 **Human KOS Auto-Attach Action** 按钮。侧车自动完成「五维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索」并直接写入 DB III（`binding_source=auto_attach`）；界面只在消息上方显示一行紧凑的折叠状态条（点击可展开完整轨迹）并弹出 Toast，**不产生任何多余气泡，也不进入后续 LLM 上下文**。
+   正常对话后，直接点击助手回复下方的 **Human KOS Auto-Attach Action** 按钮。侧车自动完成「五维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索」并直接写入 DB III（`binding_source=auto_attach`）；界面只在消息上方显示一行紧凑的折叠状态条（点击可展开完整轨迹）并弹出 Toast，**不产生任何多余气泡，也不进入后续 LLM 上下文**。对同一条消息重复点击该按钮时，新一轮会先覆盖上一轮的状态轨迹（而不是在其后继续追加），因此反复挂载只会留下最近一次的过程（`BUG-17`）。
+   - **原生彩色标签同步（`sync_owui_tags = True`）**：挂载成功后，Action 与 Filter（自主 `/attach` 与 `/attach confirm`）会自动把五维锚点单向投射为 Open WebUI 原生多对多标签（`域·` 蓝 / `活·` 绿 / `法·` 青 / `物·` 琥珀 / `姿·` 紫，保留你手工打的非 KOS 标签）。此后在 `Ctrl+K` 搜索框输入多组 `tag:` 即可做多维布尔交集检索，在分组 `Chats → Board` 视图也可按 `Tags` 分列重叠查看。如需在侧边栏一眼识别已挂载会话，可将可选 Valve `mark_attached_badge_in_title` 设为 `True`（幂等加前缀 `✦ `）。
 
 2. **命令式自主挂载（Filter）与手工备用**  
    也可以在聊天框输入：
@@ -237,9 +238,11 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 
 ### 4.5 删了会话之后，DB III 怎么办
 
-DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂好的五维锚点。三个入口用来保持一致：
+DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂好的五维锚点。四个入口用来保持一致：
 
 1. **自动标记（推荐，默认）**：启用 `Chat Delete Sync` 后，删除会话会把它在 DB III 里标记为「源会话已删除」。数据还在，随时可以复核。把它的 `on_chat_deleted` Valve 改成 `purge` 则改为立即删除。
+
+   > 对话本身被删掉时，它的 **KOS 标签与消息轨迹会一起消失**（Open WebUI 在删除前解绑该会话的标签；同名标签若仍被其他会话使用则保留），DB III 里的记录只是被标记、不会被连带删除。
 2. **对话内对账**：输入
 
    ```text
@@ -261,12 +264,21 @@ DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂
    这条指令由 Filter 直接处理，不经过模型。**整轮的可见结论也只来自插件**：`inlet` 会剥掉当轮的工具，`outlet` 会用插件的输出覆盖模型的话术——实测中模型会拿着「操作之后」的计数宣布「什么都没删」，与插件输出冲突，所以不给它插话的机会。
 
 3. **控制台逐条删**：打开 <http://127.0.0.1:8787/map> → **映射工作台** → **已记录会话**，每条右侧有「删除」。第一次点击只是进入「确认删除」待命态并提示会影响几个锚点，再点一次才真正删除。
+4. **在对话里撤销挂载**：输入
+
+   ```text
+   /attach detach
+   ```
+
+   会删除该会话的 DB III 记录，并把 Open WebUI 侧的投影一起撤回：移除本会话上的 `域·/活·/法·/物·/姿·` 标签（只解除本会话的关联；同名标签若仍被其他会话使用则保留，不会连累别的会话），把该消息上的 KOS 状态轨迹整段换成一条「已撤销该会话的 KOS 挂载（回收 N 条映射）」，并去掉可选的 `✦ ` 标题徽章。`/attach gc confirm …` 删掉的会话也会做同样的清理。
 
 > 事件是「删除之后」的通知，且 kos-engine 没启动时会被静默丢弃。所以停机期间删掉的会话，先输入 `/attach gc scan` 对账：Filter 直接读本用户的会话列表，与 DB III 里 `source_client=open_webui` 的记录做差集，**只标记、不删除**；标记后再用 `/attach gc` 查看、`/attach gc confirm …` 清理。读不到会话列表时它会明确报错并保持账本不动。
 
 > **临时会话有单独的期限**。Open WebUI 的临时会话（`temporary:`，旧版 `local:`）不会出现在会话列表里，所以对账时按「存活」处理——否则在临时会话里做的每次 `/attach` 都会被误判成源会话已删除。代价是这类记录不会因差集而被判删，因此由 Filter Valve `unlisted_session_ttl_days`（默认 `30` 天）兜底：超过该天数没再 `/attach` 的临时会话，下一次 `/attach gc scan` 会把它**标记**为待清理（同样只标记、不删除），之后照常 `/attach gc` 查看、`/attach gc confirm …` 回收；若它在被标记之后又发生过 `/attach`，下一次 `scan` 会撤回标记（它仍活着），按当时的年龄重新判定。设为 `0` 表示关闭这条检查、临时会话永久保留。该检查只在 `/attach gc scan` 时执行，不跑后台定时任务。
 
 > 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。
+
+> **在 `/map` 控制台删除后，投影会自动补清**：控制台与 HTTP API 的删除发生在 Open WebUI 之外（拿不到它的登录令牌），所以标签与状态轨迹不会在同一秒消失；该会话**下一次普通对话**时，Filter 会发现「本地有 KOS 标签、账本里却没有这条会话」，随即按上面的规则撤回投影，也可以在此时运行 `/attach gc scan` 立即对账补清。自愈只在引擎明确返回「无该会话」时执行，引擎不可达则原样保留，避免误删。
 
 ---
 
