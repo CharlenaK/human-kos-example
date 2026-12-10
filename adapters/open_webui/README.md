@@ -47,6 +47,7 @@
 ## 日常使用示例
 
 - **推荐（零气泡、不污染上下文）**：点击任意模型回复下方的 **Human KOS Auto-Attach Action** 按钮 → 侧车复用 Open WebUI 当前模型与 `kos-engine`（5 维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索）自主判别并直接挂载 DB III（`binding_source=auto_attach`），仅在消息上方显示紧凑单行 `StatusHistory` 状态条（可点开看检索轨迹）与 Toast 提示，**零新增对话气泡、不进入后续 LLM 上下文**；
+- **五维锚点自动投射原生彩色 Tags（`FEAT-20`）**：Action 与 Filter（自主 `/attach` 与 `/attach confirm`）均内置 Valve `sync_owui_tags=True`，挂载成功后自动把五维锚点单向投射为 Open WebUI 原生多对多彩色标签（`域·` 蓝 / `活·` 绿 / `法·` 青 / `物·` 琥珀 / `姿·` 紫），保留你手工打的非 KOS 标签并实时推送 `chat:tags`；支持 `Ctrl+K` 输入多组 `tag:` 做布尔交集检索，或在文件夹 `Board` 视图按 `Tags` 分列重叠展示。另有可选 Valve `mark_attached_badge_in_title=False`，开启后在已挂载会话标题前幂等追加 `✦ `；
 - **命令式自主挂载**：对话内直接输入 `/attach`（或 `/attach 聚焦主题`）→ Filter 在 `inlet` 侧车完成自主检索与挂载，`outlet` 输出紧凑的 B1 折叠块（`<details>`）；后续所有正常对话回合 `inlet` 自动从 `messages[]` 剥离历史 `/attach*` 问答对，保证主会话上下文零污染；
 - **手工精细覆写（备用）**：输入 `/attach-manual 知识图谱与认知科学` 查看隔离五维候选，再输入 `/attach confirm DOMAIN:oa:T10001 PROCESS:ccs:10010147` 写入 DB III（`binding_source=user_attach`）；
 - 点消息工具栏的 **Human KOS Topological Explore Action** → 沿边 2-hop 展开，并在消息里追加「沿边拓扑探索摘要」；

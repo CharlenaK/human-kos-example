@@ -16,6 +16,19 @@ import httpx
 from pydantic import BaseModel, Field
 
 _KOS_CMD_PREFIX_RE = re.compile(r"^/attach(?:-manual)?(?:\s|$)", re.IGNORECASE)
+_UNLISTED_CHAT_ID_PREFIXES = ("temporary:", "local:")
+
+# One-way projection from KOS 5 facets to Open WebUI native resource_tag names & palette.
+# Palette values come strictly from Open WebUI src/lib/utils/tags.ts::tagColors.
+_FACET_TAG_META: Dict[str, Tuple[str, str]] = {
+    "DOMAIN": ("域·", "blue"),
+    "ACTIVITY": ("活·", "green"),
+    "PROCESS": ("法·", "teal"),
+    "ARTIFACT": ("物·", "amber"),
+    "STANCE": ("姿·", "violet"),
+}
+_KOS_TAG_PREFIXES: Tuple[str, ...] = tuple(prefix for prefix, _ in _FACET_TAG_META.values())
+_ATTACHED_TITLE_BADGE = "✦ "
 
 
 def _content_to_text(content: Any) -> str:
@@ -182,6 +195,114 @@ async def _call_open_webui_host_llm(
     return _extract_assistant_message_from_owui_response(resp)
 
 
+def _format_kos_tag_specs(applied_bindings: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """Map applied DB III bindings to deduplicated (tag_name, owui_color) pairs."""
+    specs: List[Tuple[str, str]] = []
+    seen: set = set()
+    for binding in applied_bindings:
+        facet = str(binding.get("facet_type") or "").strip().upper()
+        meta = _FACET_TAG_META.get(facet)
+        if not meta:
+            continue
+        prefix, color = meta
+        raw_label = str(binding.get("canonical_label") or binding.get("node_id") or "").strip()
+        label = re.sub(r"\s+", "_", raw_label)
+        if not label:
+            continue
+        tag_name = f"{prefix}{label}"
+        key = tag_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        specs.append((tag_name, color))
+    return specs
+
+
+async def _project_kos_to_open_webui(
+    chat_id: str,
+    applied_bindings: List[Dict[str, Any]],
+    user: Optional[Dict[str, Any]],
+    emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+    *,
+    sync_tags: bool,
+    mark_title_badge: bool,
+) -> Dict[str, Any]:
+    """One-way projection of confirmed KOS anchors into Open WebUI native Tags and optional title badge.
+
+    Never mutates L1 or DB III; gracefully no-ops on incognito chats or outside an Open WebUI host.
+    """
+    summary: Dict[str, Any] = {
+        "tags_synced": [],
+        "title_updated": False,
+        "skipped_reason": None,
+    }
+    if not sync_tags and not mark_title_badge:
+        summary["skipped_reason"] = "disabled"
+        return summary
+    if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        summary["skipped_reason"] = "unlisted_chat"
+        return summary
+
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+        from open_webui.models.tags import Tags  # type: ignore[import-not-found]
+    except Exception:
+        summary["skipped_reason"] = "host_unavailable"
+        return summary
+
+    user_id = str(user.get("id") or "").strip() if isinstance(user, dict) else ""
+
+    if sync_tags:
+        specs = _format_kos_tag_specs(applied_bindings)
+        if specs:
+            try:
+                existing_models = await Tags.get_tags_by_resource("chat", chat_id)
+            except Exception:
+                existing_models = []
+            preserved = [
+                str(getattr(t, "name", "") or "").strip()
+                for t in (existing_models or [])
+                if str(getattr(t, "name", "") or "").strip()
+                and not str(getattr(t, "name", "") or "").strip().startswith(_KOS_TAG_PREFIXES)
+            ]
+            new_kos_names = [name for name, _ in specs]
+            merged_names = list(dict.fromkeys([*preserved, *new_kos_names]))
+            try:
+                if user_id:
+                    await Tags.set_resource_tags("chat", chat_id, merged_names, user_id)
+                else:
+                    await Chats.update_chat_tags_by_id(chat_id, merged_names)
+                if user_id:
+                    for tag_name, color in specs:
+                        try:
+                            await Tags.update_tag_color_by_name_and_user_id(tag_name, user_id, color)
+                        except Exception:
+                            pass
+                summary["tags_synced"] = new_kos_names
+                if emitter is not None:
+                    await emitter({"type": "chat:tags", "data": merged_names})
+            except Exception as exc:
+                summary["tags_error"] = str(exc)[:160]
+
+    if mark_title_badge:
+        try:
+            current_title = await Chats.get_chat_title_by_id(chat_id)
+            if isinstance(current_title, str) and current_title.strip():
+                stripped = current_title.strip()
+                if not stripped.startswith(_ATTACHED_TITLE_BADGE.strip()):
+                    new_title = f"{_ATTACHED_TITLE_BADGE}{stripped}"
+                    updated = await Chats.update_chat_title_by_id(chat_id, new_title)
+                    if updated is not None:
+                        summary["title_updated"] = True
+                        summary["new_title"] = new_title
+                        if emitter is not None:
+                            await emitter({"type": "chat:title", "data": new_title})
+        except Exception as exc:
+            summary["title_error"] = str(exc)[:160]
+
+    return summary
+
+
 class Action:
     class Valves(BaseModel):
         kos_api_url: str = Field(
@@ -231,6 +352,17 @@ class Action:
         llm_model: str = Field(
             default="",
             description="Optional model name when use_host_model=False",
+        )
+        sync_owui_tags: bool = Field(
+            default=True,
+            description=(
+                "One-way project confirmed 5-facet KOS anchors to Open WebUI native colored Tags "
+                "(域·/活·/法·/物·/姿·) for Ctrl+K multi-tag AND search and Folder Board grouping."
+            ),
+        )
+        mark_attached_badge_in_title: bool = Field(
+            default=False,
+            description="Optional: prepend '✦ ' to the Open WebUI chat title after a successful KOS mount.",
         )
         timeout_seconds: float = Field(default=30.0, ge=2.0, le=180.0)
 
@@ -390,18 +522,28 @@ class Action:
                     return {"status": "failed", "error": err, "trace_events": traces}
 
             applied = result.get("applied_bindings") or []
+            projection = await _project_kos_to_open_webui(
+                session_payload["external_session_id"],
+                applied,
+                __user__,
+                __event_emitter__,
+                sync_tags=self.valves.sync_owui_tags,
+                mark_title_badge=self.valves.mark_attached_badge_in_title,
+            )
             facets_hit = len({b.get("facet_type") for b in applied})
             compact_tags = " · ".join(
                 f"{b['facet_type']}:{b.get('canonical_label') or b['node_id']}" for b in applied[:5]
             )
             if len(applied) > 5:
                 compact_tags += f" 等 {len(applied)} 项"
-            final_status = f"已自动挂载至 Human KOS（{facets_hit} 维 · {len(applied)} 锚点）：{compact_tags}"
+            synced_count = len(projection.get("tags_synced") or [])
+            tag_suffix = f" · 已同步 {synced_count} 个原生标签" if synced_count else ""
+            final_status = f"已自动挂载至 Human KOS（{facets_hit} 维 · {len(applied)} 锚点{tag_suffix}）：{compact_tags}"
             # StatusHistory is excluded from Open WebUI MESSAGE_REPLAY_KEYS -> 100% session-unrelated.
             await self._emit_status(__event_emitter__, final_status, done=True)
             await self._emit_notification(
                 __event_emitter__,
-                f"已自动挂载 {len(applied)} 个五维锚点（可在 2D 地图 {map_url} 查看或撤销）",
+                f"已自动挂载 {len(applied)} 个五维锚点{tag_suffix}（可在 2D 地图 {map_url} 查看或撤销）",
                 level="success",
             )
             return {
@@ -412,6 +554,7 @@ class Action:
                 "rationale": rationale,
                 "map_url": map_url,
                 "trace_events": traces,
+                "owui_projection": projection,
             }
         except Exception as exc:
             err = str(exc)
