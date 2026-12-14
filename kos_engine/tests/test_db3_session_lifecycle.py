@@ -64,6 +64,16 @@ def test_regeneration_index_defaults_to_not_applicable_and_persists_changes(tmp_
         other, _, _ = db.upsert_session(_session("cherry-1", source_client="cherry_studio"))
         assert other.metadata[REGENERATION_INDEX_KEY] is None
 
+        # Legacy rows without the key are backfilled on the next schema init.
+        db._con.execute(
+            "UPDATE bridge_sessions SET metadata_json = '{}' WHERE external_session_id = 'chat-gen'"
+        )
+        db._con.commit()
+    with PersonalBridgeDB(tmp_path / "bridge.sqlite") as reopened:
+        legacy = reopened.get_session_by_external("open_webui", "chat-gen")
+        assert legacy is not None
+        assert legacy.metadata[REGENERATION_INDEX_KEY] is None
+
 
 def test_delete_session_is_idempotent_and_cascades_mappings(tmp_path: Path) -> None:
     with PersonalBridgeDB(tmp_path / "bridge.sqlite") as db:

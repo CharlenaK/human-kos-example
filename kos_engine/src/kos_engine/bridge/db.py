@@ -181,6 +181,23 @@ class PersonalBridgeDB:
             self._con.execute(
                 "CREATE INDEX IF NOT EXISTS idx_bridge_sessions_dangling ON bridge_sessions(dangling_at)"
             )
+            # Every DB III session carries the regeneration ordinal key; older rows get the
+            # explicit null ("not applicable") default without touching updated_at.
+            for row in self._con.execute(
+                "SELECT session_uid, metadata_json FROM bridge_sessions"
+            ).fetchall():
+                raw = row["metadata_json"] or "{}"
+                try:
+                    meta = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(meta, dict) or REGENERATION_INDEX_KEY in meta:
+                    continue
+                meta[REGENERATION_INDEX_KEY] = None
+                self._con.execute(
+                    "UPDATE bridge_sessions SET metadata_json = ? WHERE session_uid = ?",
+                    (json.dumps(meta, ensure_ascii=False), str(row["session_uid"])),
+                )
             now = _utcnow_iso()
             self._con.execute(
                 """
