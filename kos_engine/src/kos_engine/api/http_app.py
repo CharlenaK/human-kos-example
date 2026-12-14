@@ -36,7 +36,6 @@ from kos_engine.core.models import (
     TaxonomyChildMode,
     TaxonomySortBy,
 )
-from kos_engine.core.pack_labels import pack_display_names
 from kos_engine.core.workspace import KosWorkspace
 
 
@@ -261,7 +260,7 @@ def create_app(
             "available_extensions": available,
             "attached_extensions": {k: v.model_dump() for k, v in workspace.get_attached_packs().items()},
             # Pack ids are storage keys; every reader-facing surface renders these instead.
-            "extension_labels": pack_display_names([*available, *workspace.get_attached_packs()]),
+            "extension_labels": workspace.get_pack_labels(),
             # The map's "rebind core" control pre-fills from these paths.
             "core_path": str(workspace.core_path),
             "ext_dir": str(workspace.ext_dir) if workspace.ext_dir else None,

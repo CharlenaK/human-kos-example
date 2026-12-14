@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -13,9 +14,9 @@ from urllib.parse import quote
 import numpy as np
 
 from kos_engine.core.encoder import OnnxE5Encoder
+from kos_engine.core.pack_labels import pack_display_name
 from kos_engine.core.models import (
     ALL_FACETS,
-    KNOWN_EXT_PACKS,
     AeiDistribution,
     AttachedPackInfo,
     BreadcrumbNode,
@@ -89,6 +90,15 @@ def _flat_ic_tiers(row: Sequence) -> List[int]:
     ]
 
 
+# A pack id is a file name, never a path: the engine keeps no list of pack names, so
+# this shape check is the only thing between an HTTP caller and an arbitrary file.
+_EXT_PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+# `core` is the L1 database itself; a file of that name inside the extension directory
+# is not an extension pack and must never shadow the bound core.
+_RESERVED_PACK_IDS = frozenset({"core"})
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -141,6 +151,9 @@ class KosWorkspace:
         # Core's flat-IC tiers, computed on first viewport query (84k rows, ~15 ms) so
         # opening a workspace in a test does not pay for it up front.
         self._core_flat_ic_tiers: Optional[Tuple[int, ...]] = None
+        # (file name -> (mtime_ns, size, is_pack)) so /v1/meta does not reopen every
+        # extension file on each render; a rebuilt pack changes both mtime and size.
+        self._ext_scan_cache: Dict[str, Tuple[int, int, bool]] = {}
 
         self._sha256_verified: Optional[bool] = None
         if verify_sha256:
@@ -189,13 +202,60 @@ class KosWorkspace:
             return ["core", *sorted(self._attached.keys())]
 
     def list_available_extensions(self) -> List[str]:
+        """Every structurally valid `<pack_id>.sqlite` in the extension directory.
+
+        Discovery is directory-driven on purpose: a pack built locally is mountable
+        without an engine release, a new pack id, or an entry in any table in this
+        file. A file that is not a KOS pack (no `kos_nodes` table) or that shares the
+        core's reserved file name is skipped instead of surfacing a chip that cannot
+        be mounted.
+        """
         if self.ext_dir is None or not self.ext_dir.is_dir():
             return []
-        found = []
-        for pack_id in KNOWN_EXT_PACKS:
-            if (self.ext_dir / f"{pack_id}.sqlite").is_file():
+        found: List[str] = []
+        for path in sorted(self.ext_dir.glob("*.sqlite")):
+            pack_id = path.stem
+            if pack_id in _RESERVED_PACK_IDS or not _EXT_PACK_ID_RE.match(pack_id):
+                continue
+            if self._is_pack_file(path):
                 found.append(pack_id)
         return found
+
+    def _is_pack_file(self, path: Path) -> bool:
+        """True when `path` looks like a readable KOS pack, cached on (mtime, size)."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        key = (stat.st_mtime_ns, stat.st_size)
+        cached = self._ext_scan_cache.get(path.name)
+        if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
+            return cached[2]
+        ok = False
+        try:
+            con = sqlite3.connect(_to_readonly_sqlite_uri(path), uri=True)
+            try:
+                ok = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kos_nodes'"
+                ).fetchone() is not None
+            finally:
+                con.close()
+        except sqlite3.Error:
+            ok = False
+        self._ext_scan_cache[path.name] = (key[0], key[1], ok)
+        return ok
+
+    def _ext_pack_path(self, pack_id: str) -> Path:
+        """Resolve `<ext_dir>/<pack_id>.sqlite`, rejecting anything that is not a plain id."""
+        if not isinstance(pack_id, str) or not _EXT_PACK_ID_RE.match(pack_id or ""):
+            raise ValueError(
+                f"Invalid extension pack_id {pack_id!r}; expected [A-Za-z0-9][A-Za-z0-9_.-]*"
+            )
+        if pack_id in _RESERVED_PACK_IDS:
+            raise ValueError(f"'{pack_id}' is the bound core database, not an extension pack")
+        if self.ext_dir is None:
+            raise FileNotFoundError("Extension directory ext_dir is not configured")
+        return (self.ext_dir / f"{pack_id}.sqlite").resolve()
 
     def _verify_manifest_sha256(self, file_path: Path) -> bool:
         manifest_path = self.core_path.parent / "MANIFEST.json"
@@ -277,18 +337,14 @@ class KosWorkspace:
             )
 
     def attach_extension(self, pack_id: str) -> AttachedPackInfo:
-        if pack_id not in KNOWN_EXT_PACKS:
-            raise ValueError(f"Unknown extension pack_id '{pack_id}'; allowed={KNOWN_EXT_PACKS}")
-        if self.ext_dir is None:
-            raise FileNotFoundError("Extension directory ext_dir is not configured")
+        """Mount any structurally valid pack file; no id list decides what is mountable."""
+        pack_path = self._ext_pack_path(pack_id)
+        if not pack_path.is_file():
+            raise FileNotFoundError(f"Extension pack not found: {pack_path}")
 
         with self._lock:
             if pack_id in self._attached:
                 return self._attached[pack_id]
-
-            pack_path = (self.ext_dir / f"{pack_id}.sqlite").resolve()
-            if not pack_path.is_file():
-                raise FileNotFoundError(f"Extension pack not found: {pack_path}")
 
             alias = f"ext_{pack_id}"
             uri = _to_readonly_sqlite_uri(pack_path)
@@ -340,6 +396,7 @@ class KosWorkspace:
                     pack_id=pack_id,
                     db_alias=alias,
                     file_path=pack_path.name,
+                    display_name=self._pack_self_label(pack_id),
                     pack_kind=pack_kind,
                     node_count=node_count,
                     embedding_count=emb_count,
@@ -385,6 +442,55 @@ class KosWorkspace:
                 row = self._con.execute(_TIER_STATS_SQL.format(schema="main")).fetchone()
                 self._core_flat_ic_tiers = tuple(_flat_ic_tiers(row))
             return self._core_flat_ic_tiers
+
+    def _pack_self_label(self, pack_id: str) -> Optional[str]:
+        """The name a pack carries in its own `kos_meta`, or None.
+
+        A locally built pack is the only thing that knows what it is called; the engine
+        must not keep a table of those names. Builders that want a readable chip write
+        `pack_label_zh` / `pack_label_en` (or a single `pack_label`) into `kos_meta`.
+        """
+        try:
+            path = self._ext_pack_path(pack_id)
+        except (ValueError, FileNotFoundError):
+            return None
+        if not path.is_file():
+            return None
+        try:
+            con = sqlite3.connect(_to_readonly_sqlite_uri(path), uri=True)
+            try:
+                rows = dict(con.execute("SELECT key, value FROM kos_meta").fetchall())
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
+        zh = str(rows.get("pack_label_zh") or "").strip()
+        en = str(rows.get("pack_label_en") or "").strip()
+        if zh and en:
+            return f"【{zh}（{en}）】"
+        return zh or en or (str(rows.get("pack_label") or "").strip() or None)
+
+    def pack_label(self, pack_id: str) -> str:
+        """One reader-facing label: published table, then the pack's own name, then id."""
+        label = pack_display_name(pack_id)
+        if label != pack_id:
+            return label
+        info = self._attached.get(pack_id)
+        if info is not None and info.display_name:
+            return info.display_name
+        return self._pack_self_label(pack_id) or pack_id
+
+    def get_pack_labels(self) -> Dict[str, str]:
+        """Reader-facing label per mountable pack: published table first, else the pack.
+
+        The table only covers the packs this release ships. Anything else is named by
+        the pack itself, so a rebuilt or newly added local pack is readable without an
+        engine change, and an unlabelled one falls back to its bare id instead of a
+        plausible-looking wrong name.
+        """
+        with self._lock:
+            ids = sorted(set(self.list_available_extensions()) | set(self._attached))
+        return {pack_id: self.pack_label(pack_id) for pack_id in ids}
 
     def get_attached_packs(self) -> Dict[str, AttachedPackInfo]:
         with self._lock:

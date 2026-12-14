@@ -9,30 +9,11 @@ from pydantic import BaseModel, Field
 FacetType = Literal["DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE"]
 ALL_FACETS: Tuple[FacetType, ...] = ("DOMAIN", "ACTIVITY", "PROCESS", "ARTIFACT", "STANCE")
 
-ExtPackId = Literal[
-    "aat",
-    "cn_rel",
-    "compendium",
-    "dila",
-    "edam",
-    "glottolog",
-    "iscedf",
-    "lcsh",
-    "periodo",
-    "unesco",
-]
-KNOWN_EXT_PACKS: Tuple[str, ...] = (
-    "aat",
-    "cn_rel",
-    "compendium",
-    "dila",
-    "edam",
-    "glottolog",
-    "iscedf",
-    "lcsh",
-    "periodo",
-    "unesco",
-)
+# Extension packs are discovered from the extension directory at runtime: any
+# structurally valid `<pack_id>.sqlite` next to the core is mountable, so a pack built
+# locally needs no engine release and no entry in a source-code list. A pack may be
+# self-described through `kos_meta` (`pack_label_zh`/`pack_label_en`); packs without it
+# are shown by their id.
 
 DistTier = Literal["dist_core", "dist_ext_permissive", "dist_ext_sa", "local_only"]
 RetrievalMode = Literal["bm25", "vector", "hybrid"]
@@ -107,6 +88,10 @@ class AttachedPackInfo(BaseModel):
     db_alias: str
     file_path: str
     pack_kind: Literal["standard", "cn_rel"]
+    # Reader-facing name the pack carries in its own `kos_meta` (`pack_label_zh`/
+    # `pack_label_en`). Packs that do not describe themselves stay `None` and are shown by
+    # their id -- never by an invented name.
+    display_name: Optional[str] = None
     node_count: int = 0
     embedding_count: int = 0
     edge_count: int = 0

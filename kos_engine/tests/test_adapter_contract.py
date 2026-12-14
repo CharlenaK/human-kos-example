@@ -106,17 +106,19 @@ def test_extension_labels_name_every_pack_for_a_reader() -> None:
     the label table instead. A pack without an entry falls back to its bare id, which is
     visible rather than a plausible-looking wrong name.
     """
-    from kos_engine.core.models import KNOWN_EXT_PACKS
     from kos_engine.core.pack_labels import PACK_DISPLAY_NAMES, pack_display_name
 
-    assert set(KNOWN_EXT_PACKS) <= set(PACK_DISPLAY_NAMES), "every pack needs a display name"
-    for pack_id in KNOWN_EXT_PACKS:
-        zh, abbr = PACK_DISPLAY_NAMES[pack_id]
+    # The table names the packs this release ships. It is a convenience, not a gate:
+    # `test_local_ext_discovery` proves an unknown id is still discovered and mounted,
+    # and named by the pack itself.
+    for pack_id, (zh, abbr) in PACK_DISPLAY_NAMES.items():
         assert zh and abbr
         label = pack_display_name(pack_id)
         assert label == f"【{zh}（{abbr}）】"
-        # The storage key itself must not leak into what a reader sees.
-        assert pack_id not in label
+        # The storage key itself must not leak into what a reader sees. `core` is the one
+        # exception: its label legitimately ends in the abbreviation "core".
+        if pack_id != "core":
+            assert pack_id not in label
     assert pack_display_name("no_such_pack") == "no_such_pack"
 
 

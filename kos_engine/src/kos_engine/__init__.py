@@ -2,7 +2,6 @@
 
 from kos_engine.core.models import (
     ALL_FACETS,
-    KNOWN_EXT_PACKS,
     AeiDistribution,
     AttachedPackInfo,
     BreadcrumbNode,
@@ -22,7 +21,6 @@ from kos_engine.core.workspace import KosWorkspace
 
 __all__ = [
     "ALL_FACETS",
-    "KNOWN_EXT_PACKS",
     "AeiDistribution",
     "AttachedPackInfo",
     "BreadcrumbNode",

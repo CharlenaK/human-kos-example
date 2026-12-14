@@ -437,7 +437,7 @@ def get_taxonomy_atlas(
                     sections.append(
                         TaxonomyPackSection(
                             pack_id=pid,
-                            pack_label=pack_display_name(pid),
+                            pack_label=ws.pack_label(pid),
                             source_id=src_id,
                             facet_type=f,
                             topology=topology,
