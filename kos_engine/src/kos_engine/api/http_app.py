@@ -613,6 +613,14 @@ def create_app(
     ) -> List[Dict[str, Any]]:
         return [s.model_dump() for s in bridge_db.list_sessions(limit=limit, source_client=source_client)]
 
+    @app.get("/v1/bridge/sessions/by-external")
+    def api_bridge_session_by_external(
+        source_client: str = Query(..., description="Client identifier, e.g. 'open_webui'"),
+        external_session_id: str = Query(..., description="Client-side conversation id"),
+    ) -> Optional[Dict[str, Any]]:
+        session = bridge_db.get_session_by_external(source_client, external_session_id)
+        return session.model_dump() if session is not None else None
+
     @app.get("/v1/bridge/sessions/dangling")
     def api_bridge_dangling_sessions(
         source_client: Optional[str] = Query(None),

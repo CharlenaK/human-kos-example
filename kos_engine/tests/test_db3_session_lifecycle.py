@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from kos_engine.bridge.db import PersonalBridgeDB
-from kos_engine.bridge.models import FacetBinding, SessionInput
+from kos_engine.bridge.models import REGENERATION_INDEX_KEY, FacetBinding, SessionInput
 
 _OLD_BRIDGE_SESSIONS_DDL = """
 CREATE TABLE bridge_sessions (
@@ -41,6 +41,28 @@ def _session(external_id: str, *, source_client: str = "open_webui", title: str 
 
 def _binding(node_id: str, facet: str = "PROCESS") -> FacetBinding:
     return FacetBinding(facet_type=facet, node_id=node_id, canonical_label=f"label-{node_id}", confidence=0.9)
+
+
+def test_regeneration_index_defaults_to_not_applicable_and_persists_changes(tmp_path: Path) -> None:
+    """DB III metadata records the reply generation; clients without it stay null."""
+    with PersonalBridgeDB(tmp_path / "bridge.sqlite") as db:
+        first, _, action = db.upsert_session(_session("chat-gen"))
+        assert action == "inserted"
+        assert first.metadata[REGENERATION_INDEX_KEY] is None
+        assert db.get_session_by_external("open_webui", "chat-gen").session_uid == first.session_uid
+        assert db.get_session_by_external("open_webui", "missing") is None
+
+        # Same title/content/turn_count but a new sibling ordinal must still be persisted.
+        changed = _session("chat-gen")
+        changed.metadata = {REGENERATION_INDEX_KEY: 2}
+        updated, _, action = db.upsert_session(changed)
+        assert action == "updated"
+        assert updated.session_uid == first.session_uid
+        assert updated.metadata[REGENERATION_INDEX_KEY] == 2
+
+        # A client with no sibling concept gets the explicit null default.
+        other, _, _ = db.upsert_session(_session("cherry-1", source_client="cherry_studio"))
+        assert other.metadata[REGENERATION_INDEX_KEY] is None
 
 
 def test_delete_session_is_idempotent_and_cascades_mappings(tmp_path: Path) -> None:

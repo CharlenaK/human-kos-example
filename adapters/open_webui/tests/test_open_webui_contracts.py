@@ -1387,3 +1387,498 @@ async def test_auto_attach_rerun_replaces_its_own_status_trail(monkeypatch: pyte
     assert await action_mod._clear_previous_kos_status("chat-1", "") == 0
     assert await action_mod._status_history_sync("temporary:session:1", "msg-1") == {}
 
+
+class _FakeOwuiRegenHost(_FakeOwuiHost):
+    """Host stand-in with tags, titles and a message tree for regeneration work."""
+
+    def __init__(self, initial_tags=None, initial_titles=None, initial_messages=None) -> None:
+        super().__init__(initial_tags=initial_tags, initial_titles=initial_titles)
+        self.messages = {
+            chat_id: {message_id: dict(message) for message_id, message in rows.items()}
+            for chat_id, rows in (initial_messages or {}).items()
+        }
+
+    async def get_message_by_id_and_message_id(self, chat_id: str, message_id: str):
+        message = self.messages.get(chat_id, {}).get(message_id)
+        return dict(message) if isinstance(message, dict) else None
+
+    async def upsert_message_to_chat_by_id_and_message_id(self, chat_id: str, message_id: str, patch):
+        row = self.messages.setdefault(chat_id, {}).setdefault(message_id, {"id": message_id})
+        row.update(patch)
+        return {"id": chat_id}
+
+    async def get_messages_map_by_chat_id(self, chat_id: str, db=None):
+        rows = self.messages.get(chat_id)
+        return {mid: dict(message) for mid, message in rows.items()} if rows else None
+
+
+def _assistant_payload(message_id: str, *, content: str = "已挂载") -> dict:
+    return {
+        "id": message_id,
+        "role": "assistant",
+        "content": content,
+        "output": [
+            {
+                "type": "message",
+                "id": f"msg_{message_id}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": content}],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_filter_regenerated_attach_command_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-19: regenerating a /attach* command reuses the receipt and never replays its side effects."""
+    action_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action_replay"
+    )
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_replay"
+    )
+    chat_id = "chat-regen-command"
+    host = _FakeOwuiRegenHost(
+        initial_titles={chat_id: "重新生成命令测试"},
+        initial_messages={
+            chat_id: {
+                "u1": {"id": "u1", "role": "user", "content": "/attach", "childrenIds": ["a1"], "meta": {}},
+                "a1": {"id": "a1", "role": "assistant", "content": "", "statusHistory": []},
+            }
+        },
+    )
+    _install_revoke_host(monkeypatch, host)
+
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            proc_node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+            calls = {"n": 0}
+
+            async def fake_host_llm(messages, tools):
+                calls["n"] += 1
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_commit_replay",
+                            "type": "function",
+                            "function": {
+                                "name": "kos_commit_attach",
+                                "arguments": json.dumps(
+                                    {
+                                        "bindings": [
+                                            {
+                                                "facet_type": "PROCESS",
+                                                "node_id": proc_node.node_id,
+                                                "confidence": 0.93,
+                                                "reason": "单分面检索核验了 LLM 上下文管理过程，breadcrumb 与对话一致",
+                                            }
+                                        ],
+                                        "rationale": "核验后自主挂载",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+
+            filt = filter_mod.Filter(http_client=client, llm_caller=fake_host_llm)
+            filt.valves.retrieval_mode = "bm25"
+            filt.valves.max_auto_steps = 1
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            first_body = {
+                "chat_id": chat_id,
+                "metadata": {
+                    "title": "重新生成命令测试",
+                    "message_id": "a1",
+                    "user_message_id": "u1",
+                    "user_message": {"id": "u1", "childrenIds": ["a1"], "content": "/attach"},
+                },
+                "messages": [
+                    {"role": "user", "content": "请解释大语言模型的上下文管理机制。"},
+                    {"role": "assistant", "content": "上下文管理包含窗口裁剪、摘要压缩与外部检索。"},
+                    {"role": "user", "content": "/attach"},
+                ],
+            }
+            first_inlet = await filt.inlet(first_body, __event_emitter__=emitter)
+            assert first_inlet["max_tokens"] == 16
+            assert calls["n"] == 1
+            assert bridge.get_stats()["sessions"] == 1
+            assert bridge.get_stats()["mappings"] == 1
+            assert host.messages[chat_id]["u1"]["meta"]["kos_command_receipt"]["command"] == "/attach"
+
+            first_outlet = await filt.outlet(
+                {
+                    "chat_id": chat_id,
+                    "messages": [
+                        {"id": "u1", "role": "user", "content": "/attach"},
+                        _assistant_payload("a1"),
+                    ],
+                },
+                __event_emitter__=emitter,
+            )
+            first_text = first_outlet["messages"][-1]["content"]
+
+            activations = {a.node_id: a.touch_count for a in bridge.list_activations()}
+            host.messages[chat_id]["u1"]["childrenIds"] = ["a1", "a2"]
+            host.messages[chat_id]["a2"] = {
+                "id": "a2",
+                "role": "assistant",
+                "content": "",
+                "statusHistory": [],
+            }
+            events.clear()
+            replay_body = {
+                "chat_id": chat_id,
+                "metadata": {
+                    "title": "重新生成命令测试",
+                    "message_id": "a2",
+                    "user_message_id": "u1",
+                    "user_message": {"id": "u1", "childrenIds": ["a1", "a2"], "content": "/attach"},
+                },
+                "tool_ids": ["server:mcp:human-kos-engine"],
+                "messages": [
+                    {"role": "user", "content": "请解释大语言模型的上下文管理机制。"},
+                    {"role": "assistant", "content": "上下文管理包含窗口裁剪、摘要压缩与外部检索。"},
+                    {"role": "user", "content": "/attach"},
+                ],
+            }
+            replayed = await filt.inlet(replay_body, __event_emitter__=emitter)
+            assert replayed["max_tokens"] == 16
+            assert replayed["tools"] == [] if "tools" in replayed else True
+            assert calls["n"] == 1, "regenerate must not run the sidecar again"
+            assert bridge.get_stats()["mappings"] == 1
+            assert {a.node_id: a.touch_count for a in bridge.list_activations()} == activations
+            assert any(
+                e["type"] == "status" and "未重复执行" in e["data"]["description"] for e in events
+            )
+
+            replay_outlet = await filt.outlet(
+                {
+                    "chat_id": chat_id,
+                    "messages": [
+                        {"id": "u1", "role": "user", "content": "/attach"},
+                        _assistant_payload("a2"),
+                    ],
+                },
+                __event_emitter__=emitter,
+            )
+            assert replay_outlet["messages"][-1]["content"] == first_text
+    finally:
+        bridge.close()
+        ws.close()
+
+
+@pytest.mark.asyncio
+async def test_filter_regenerated_detach_command_keeps_current_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-19 (destructive case): regenerating an old /attach detach must not delete the current mount."""
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_detach_replay"
+    )
+    chat_id = "chat-regen-detach"
+    host = _FakeOwuiRegenHost(
+        initial_titles={chat_id: "重新生成 detach 测试"},
+        initial_messages={
+            chat_id: {
+                "u1": {
+                    "id": "u1",
+                    "role": "user",
+                    "content": "/attach detach",
+                    "childrenIds": ["a1", "a2"],
+                    "meta": {
+                        "kos_command_receipt": {
+                            "command": "/attach detach",
+                            "text": "<details><summary>已撤销</summary></details>",
+                        }
+                    },
+                },
+                "a1": {"id": "a1", "role": "assistant", "content": "旧撤销结果"},
+                "a2": {"id": "a2", "role": "assistant", "parentId": "u1", "content": ""},
+            }
+        },
+    )
+    _install_revoke_host(monkeypatch, host)
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+            await client.post(
+                "/v1/bridge/attach/confirm",
+                json={
+                    "session": {
+                        "source_client": "open_webui",
+                        "external_session_id": chat_id,
+                        "title": "当前挂载",
+                        "content_text": "正文",
+                        "turn_count": 2,
+                        "metadata": {"regeneration_index": 1},
+                    },
+                    "bindings": [{"facet_type": "PROCESS", "node_id": node.node_id}],
+                },
+            )
+            assert bridge.get_session_by_external("open_webui", chat_id) is not None
+
+            filt = filter_mod.Filter(http_client=client)
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            out = await filt.inlet(
+                {
+                    "chat_id": chat_id,
+                    "metadata": {
+                        "message_id": "a2",
+                        "user_message_id": "u1",
+                        "user_message": {"id": "u1", "childrenIds": ["a1", "a2"]},
+                    },
+                    "messages": [{"role": "user", "content": "/attach detach"}],
+                },
+                __event_emitter__=emitter,
+            )
+            assert out["max_tokens"] == 16
+            assert bridge.get_session_by_external("open_webui", chat_id) is not None
+            assert any(
+                e["type"] == "status" and "未重复执行" in e["data"]["description"] for e in events
+            )
+    finally:
+        bridge.close()
+        ws.close()
+
+
+@pytest.mark.asyncio
+async def test_filter_regenerated_sibling_inherits_session_mount_status(tmp_path: Path) -> None:
+    """BUG-20: a regenerated normal reply shows the session-level KOS mount summary."""
+    filter_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_attach_filter.py", "kos_attach_filter_inherit"
+    )
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            chat_id = "chat-regen-status"
+            node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+            await client.post(
+                "/v1/bridge/attach/confirm",
+                json={
+                    "session": {
+                        "source_client": "open_webui",
+                        "external_session_id": chat_id,
+                        "title": "重新生成状态测试",
+                        "content_text": "正文",
+                        "turn_count": 2,
+                        "metadata": {"regeneration_index": 1},
+                    },
+                    "bindings": [{"facet_type": "PROCESS", "node_id": node.node_id}],
+                },
+            )
+            filt = filter_mod.Filter(http_client=client)
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+
+            first = await filt.inlet(
+                {
+                    "chat_id": chat_id,
+                    "metadata": {
+                        "message_id": "a1",
+                        "user_message_id": "u1",
+                        "user_message": {"id": "u1", "childrenIds": ["a1"]},
+                    },
+                    "messages": [{"role": "user", "content": "继续分析"}],
+                },
+                __event_emitter__=emitter,
+            )
+            assert first["chat_id"] == chat_id
+            assert not any(e["type"] == "status" for e in events)
+
+            events.clear()
+            await filt.inlet(
+                {
+                    "chat_id": chat_id,
+                    "metadata": {
+                        "message_id": "a2",
+                        "user_message_id": "u1",
+                        "user_message": {"id": "u1", "childrenIds": ["a1", "a2"]},
+                    },
+                    "messages": [{"role": "user", "content": "继续分析"}],
+                },
+                __event_emitter__=emitter,
+            )
+            statuses = [e["data"] for e in events if e["type"] == "status"]
+            assert any(
+                "Human KOS 会话已挂载" in s["description"] and "重新生成继承" in s["description"]
+                for s in statuses
+            )
+            assert all(s.get(filter_mod._KOS_STATUS_FLAG) is True for s in statuses)
+    finally:
+        bridge.close()
+        ws.close()
+
+
+def test_should_reset_session_generation_rules() -> None:
+    action_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action_genrules"
+    )
+    assert action_mod._should_reset_session({"metadata": {"regeneration_index": 1}}, 2) is True
+    assert action_mod._should_reset_session({"metadata": {"regeneration_index": 2}}, 2) is False
+    assert action_mod._should_reset_session({"metadata": {"regeneration_index": 2}}, 1) is True
+    assert action_mod._should_reset_session({"metadata": {}}, 1) is False
+    assert action_mod._should_reset_session({"metadata": {}}, 2) is True
+    assert action_mod._should_reset_session(None, 2) is False
+
+
+@pytest.mark.asyncio
+async def test_action_new_sibling_resets_and_reattaches_with_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FEAT-23: clicking auto-attach on a regenerated sibling wipes the old mount, then reattaches."""
+    action_mod = _load_module(
+        ADAPTER_DIR / "functions" / "kos_auto_attach_action.py", "kos_auto_attach_action_regen"
+    )
+    chat_id = "chat-regen-action"
+    host = _FakeOwuiRegenHost(
+        initial_tags={chat_id: ["my-manual-tag", "域·Old_anchor"]},
+        initial_titles={chat_id: "✦ 旧标题"},
+        initial_messages={
+            chat_id: {
+                "u1": {"id": "u1", "role": "user", "content": "旧问题", "childrenIds": ["a1", "a2"]},
+                "a1": {
+                    "id": "a1",
+                    "role": "assistant",
+                    "content": "旧回复",
+                    "statusHistory": [
+                        {"description": "已自动挂载至 Human KOS（4 维 · 7 锚点）", "done": True},
+                        {"description": "转写完成（3 段）", "done": True, "hidden": True},
+                    ],
+                },
+                "a2": {"id": "a2", "role": "assistant", "parentId": "u1", "content": "", "statusHistory": []},
+            }
+        },
+    )
+    _install_revoke_host(monkeypatch, host)
+
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            old_node = ws.search_facet("大语言模型", "PROCESS", mode="bm25", top_k=1)[0]
+            new_node = ws.get_taxonomy_atlas(facet="STANCE", include_l2=False).sections[0].roots[0]
+            seeded = await client.post(
+                "/v1/bridge/attach/confirm",
+                json={
+                    "session": {
+                        "source_client": "open_webui",
+                        "external_session_id": chat_id,
+                        "title": "旧标题",
+                        "content_text": "旧正文",
+                        "turn_count": 2,
+                        "metadata": {"regeneration_index": 1},
+                    },
+                    "bindings": [{"facet_type": "PROCESS", "node_id": old_node.node_id}],
+                },
+            )
+            old_session_uid = seeded.json()["session"]["session_uid"]
+
+            async def fake_host_llm(messages, tools):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_commit_regen",
+                            "type": "function",
+                            "function": {
+                                "name": "kos_commit_attach",
+                                "arguments": json.dumps(
+                                    {
+                                        "bindings": [
+                                            {
+                                                "facet_type": "STANCE",
+                                                "node_id": new_node.node_id,
+                                                "confidence": 0.9,
+                                                "reason": "新分支讨论以思想实验展开，匹配该认知姿态",
+                                            }
+                                        ],
+                                        "rationale": "新 sibling 独立重挂",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+
+            events = []
+
+            async def emitter(ev):
+                events.append(ev)
+                if ev["type"] == "status":
+                    host.messages[chat_id]["a2"]["statusHistory"].append(ev["data"])
+
+            act = action_mod.Action(http_client=client, llm_caller=fake_host_llm)
+            act.valves.retrieval_mode = "bm25"
+            act.valves.max_steps = 1
+            act.valves.mark_attached_badge_in_title = True
+            result = await act.action(
+                {
+                    "chat_id": chat_id,
+                    "id": "a2",
+                    "messages": [
+                        {"id": "u1", "role": "user", "content": "旧问题"},
+                        {"id": "a2", "role": "assistant", "content": ""},
+                    ],
+                },
+                __user__={"id": "user-1"},
+                __event_emitter__=emitter,
+            )
+            assert result["status"] == "committed"
+            assert bridge.get_session(old_session_uid) is None
+            session = bridge.get_session_by_external("open_webui", chat_id)
+            assert session is not None
+            assert session.metadata["regeneration_index"] == 2
+            assert {m.node_id for m in session.mappings} == {new_node.node_id}
+            assert old_node.node_id not in {a.node_id for a in bridge.list_activations()}
+
+            assert host.resource_tags[chat_id][0] == "my-manual-tag"
+            assert "域·Old_anchor" not in host.resource_tags[chat_id]
+            assert any(name.startswith("姿·") for name in host.resource_tags[chat_id])
+            assert host.titles[chat_id] == "✦ 旧标题"
+            assert [e["description"] for e in host.messages[chat_id]["a1"]["statusHistory"]] == [
+                "转写完成（3 段）"
+            ]
+            assert any(
+                e["description"].startswith("已自动挂载至 Human KOS")
+                for e in host.messages[chat_id]["a2"]["statusHistory"]
+            )
+            synced = {entry["id"] for entry in result.get("messages") or []}
+            assert "a1" in synced
+            assert any(
+                ev["type"] == "status" and "已自动挂载至 Human KOS" in ev["data"]["description"]
+                for ev in events
+            )
+    finally:
+        bridge.close()
+        ws.close()
+

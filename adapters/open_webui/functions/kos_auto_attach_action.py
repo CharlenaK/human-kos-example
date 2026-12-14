@@ -1,9 +1,9 @@
 """
 title: Human KOS Auto-Attach Action
 author: Human KOS Phase 3 Reference Adapter
-version: 0.2.1
+version: 0.3.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run.
+description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Clicking it on a newly regenerated sibling resets the session mount first, and every DB III session records its regeneration_index.
 """
 
 from __future__ import annotations
@@ -27,11 +27,29 @@ _KOS_STATUS_FLAG = "kos_auto_attach"
 # already accumulated in existing chats would survive the first run after the upgrade.
 _LEGACY_KOS_STATUS_PREFIXES: Tuple[str, ...] = (
     "KOS 自主挂载",
+    "KOS 自动挂载失败",
     "初筛完成：",
     "单分面检索 ",
-    "逐层下钻 `",
-    "子树递归 `",
+    "逐层下钻 ",
+    "子树递归 ",
     "已自动挂载",
+    "已撤销该会话的 KOS 挂载",
+    "正在校验 L1 节点并写入 DB III",
+    "已撤销挂载：",
+    "DB III 无待清理记录",
+    "请指定要清理的 session_uid",
+    "对账完成：",
+    "无法读取本会话",
+    "当前会话为空",
+    "正在检索 Human KOS",
+    "已注入五维隔离候选池",
+    "已静默预挂载",
+    "Human KOS 会话已挂载",
+    "Human KOS：",
+)
+_KOS_LEGACY_STATUS_RE = re.compile(
+    r"^(?:已挂载 \d+ 个五维锚点至 DB III|发现 \d+ 条待清理会话|"
+    r"已清理 \d+ 条待清理会话|已删除 \d+ 条会话)"
 )
 
 # One-way projection from KOS 5 facets to Open WebUI native resource_tag names & palette.
@@ -142,7 +160,9 @@ def _is_previous_kos_status(entry: Any) -> bool:
     description = entry.get("description")
     if not isinstance(description, str):
         return False
-    return any(description.startswith(prefix) for prefix in _LEGACY_KOS_STATUS_PREFIXES)
+    return any(
+        description.startswith(prefix) for prefix in _LEGACY_KOS_STATUS_PREFIXES
+    ) or bool(_KOS_LEGACY_STATUS_RE.match(description))
 
 
 async def _clear_previous_kos_status(chat_id: str, message_id: str) -> int:
@@ -206,6 +226,188 @@ async def _status_history_sync(
             entry["content"] = item["content"]
             break
     return {"messages": [entry]}
+
+
+def _as_generation(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed >= 1 else None
+    return None
+
+
+def _should_reset_session(existing: Optional[Dict[str, Any]], generation: Optional[int]) -> bool:
+    """A newly generated sibling replaces the previous mount instead of accumulating on it.
+
+    `existing.metadata.regeneration_index` identifies which reply produced the current
+    record. A sibling with a different ordinal (or a legacy record with no ordinal) is
+    treated as a branch change; a legacy hit on the original reply is left alone.
+    """
+    if not isinstance(existing, dict):
+        return False
+    current = _as_generation(generation)
+    if current is None:
+        return False
+    metadata = existing.get("metadata")
+    stored = _as_generation(metadata.get("regeneration_index")) if isinstance(metadata, dict) else None
+    if stored == current:
+        return False
+    if current > 1:
+        return True
+    return stored is not None
+
+
+async def _reply_generation(chat_id: str, message_id: str) -> Optional[int]:
+    """Resolve the clicked assistant's 1-based sibling ordinal from the Open WebUI chat tree."""
+    if not chat_id or not message_id:
+        return None
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
+        if not isinstance(message, dict):
+            return None
+        parent_id = message.get("parentId")
+        if not isinstance(parent_id, str) or not parent_id:
+            return None
+        parent = await Chats.get_message_by_id_and_message_id(chat_id, parent_id)
+        if not isinstance(parent, dict):
+            return None
+        children = parent.get("childrenIds")
+        if not isinstance(children, list) or message_id not in children:
+            return None
+        return children.index(message_id) + 1
+    except Exception:
+        return None
+
+
+async def _erase_kos_projection(
+    chat_id: str,
+    user: Optional[Dict[str, Any]],
+    emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+) -> Dict[str, Any]:
+    """Remove the KOS tags, title badge and every KOS status entry before a fresh attach.
+
+    Unlike `/attach detach` (BUG-18) this reset is immediately followed by a new mount, so
+    old status trails are deleted rather than collapsed into a revocation note.
+    """
+    summary: Dict[str, Any] = {
+        "tags_removed": [],
+        "tags_kept": [],
+        "title_unbadged": False,
+        "status_message_ids": [],
+        "skipped_reason": None,
+    }
+    if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        summary["skipped_reason"] = "unlisted_chat"
+        return summary
+    try:
+        from open_webui.models.chat_messages import ChatMessages  # type: ignore[import-not-found]
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+        from open_webui.models.tags import Tags  # type: ignore[import-not-found]
+    except Exception:
+        summary["skipped_reason"] = "host_unavailable"
+        return summary
+
+    user_id = str(user.get("id") or "").strip() if isinstance(user, dict) else ""
+
+    try:
+        existing = await Tags.get_tags_by_resource("chat", chat_id)
+    except Exception:
+        existing = []
+    names = [str(getattr(tag, "name", "") or "").strip() for tag in (existing or [])]
+    kos_names = [name for name in names if name and name.startswith(_KOS_TAG_PREFIXES)]
+    kept_names = [name for name in names if name and not name.startswith(_KOS_TAG_PREFIXES)]
+    if kos_names:
+        try:
+            if user_id:
+                await Tags.set_resource_tags("chat", chat_id, kept_names, user_id)
+            else:
+                await Chats.update_chat_tags_by_id(chat_id, kept_names)
+            summary["tags_removed"] = kos_names
+            summary["tags_kept"] = kept_names
+            if emitter is not None:
+                await emitter({"type": "chat:tags", "data": kept_names})
+        except Exception as exc:
+            summary["tags_error"] = str(exc)[:160]
+
+    try:
+        title = await Chats.get_chat_title_by_id(chat_id)
+        badge = _ATTACHED_TITLE_BADGE.strip()
+        if isinstance(title, str) and badge and title.startswith(badge):
+            new_title = title[len(badge):].strip()
+            if new_title:
+                updated = await Chats.update_chat_title_by_id(chat_id, new_title)
+                if updated is not None:
+                    summary["title_unbadged"] = True
+                    if emitter is not None:
+                        await emitter({"type": "chat:title", "data": new_title})
+    except Exception:
+        pass
+
+    try:
+        messages_map = await ChatMessages.get_messages_map_by_chat_id(chat_id) or {}
+    except Exception:
+        messages_map = {}
+    cleared: List[str] = []
+    for message_id, message in messages_map.items():
+        if not isinstance(message, dict):
+            continue
+        history = message.get("statusHistory")
+        if not isinstance(history, list) or not history:
+            continue
+        kept_history = [entry for entry in history if not _is_previous_kos_status(entry)]
+        if len(kept_history) == len(history):
+            continue
+        try:
+            await Chats.upsert_message_to_chat_by_id_and_message_id(
+                chat_id, message_id, {"statusHistory": kept_history}
+            )
+            cleared.append(message_id)
+        except Exception:
+            continue
+    summary["status_message_ids"] = cleared
+    return summary
+
+
+async def _status_history_sync_many(
+    chat_id: str,
+    message_ids: List[str],
+    body: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return current stored status trails for every cleared message so the tab cannot restore them."""
+    if not chat_id or not message_ids or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return {}
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+    except Exception:
+        return {}
+    content_by_id: Dict[str, str] = {}
+    for item in (body or {}).get("messages") or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str):
+            content_by_id[item["id"]] = item["content"]
+    entries: List[Dict[str, Any]] = []
+    for message_id in dict.fromkeys(mid for mid in message_ids if isinstance(mid, str) and mid):
+        try:
+            message = await Chats.get_message_by_id_and_message_id(chat_id, message_id)
+        except Exception:
+            continue
+        if not isinstance(message, dict):
+            continue
+        history = message.get("statusHistory")
+        if not isinstance(history, list):
+            history = []
+        entry: Dict[str, Any] = {"id": message_id, "statusHistory": history}
+        content = message.get("content")
+        if not isinstance(content, str):
+            content = content_by_id.get(message_id)
+        if isinstance(content, str):
+            entry["content"] = content
+        entries.append(entry)
+    return {"messages": entries} if entries else {}
 
 
 def _extract_assistant_message_from_owui_response(resp: Any) -> Dict[str, Any]:
@@ -495,15 +697,15 @@ class Action:
         self._injected_client = http_client
         self._injected_llm_caller = llm_caller
 
-    async def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _request_json(self, method: str, path: str, **kwargs: Any) -> Any:
         base = self.valves.kos_api_url.rstrip("/")
         url = f"{base}{path}"
         try:
             if self._injected_client is not None:
-                resp = await self._injected_client.post(url, json=payload)
+                resp = await self._injected_client.request(method, url, **kwargs)
             else:
                 async with httpx.AsyncClient(timeout=self.valves.timeout_seconds) as client:
-                    resp = await client.post(url, json=payload)
+                    resp = await client.request(method, url, **kwargs)
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
@@ -516,6 +718,22 @@ class Action:
                 "如果 Open WebUI 运行在 Docker 里，请把 Valves 的 kos_api_url 改成 "
                 "http://host.docker.internal:8787"
             ) from exc
+
+    async def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._request_json("POST", path, json=payload)
+
+    async def _get_session_by_external(self, chat_id: str) -> Optional[Dict[str, Any]]:
+        if not chat_id:
+            return None
+        try:
+            result = await self._request_json(
+                "GET",
+                "/v1/bridge/sessions/by-external",
+                params={"source_client": "open_webui", "external_session_id": chat_id},
+            )
+        except Exception:
+            return None
+        return result if isinstance(result, dict) else None
 
     async def _emit_status(
         self,
@@ -558,12 +776,44 @@ class Action:
         """
         chat_id = str(body.get("chat_id") or "").strip()
         message_id = str(body.get("id") or "").strip()
+        generation = await _reply_generation(chat_id, message_id)
+        sync_message_ids: List[str] = []
+
+        # Clicking a new regenerated sibling starts a fresh mount: remove the old DB III
+        # record, tags, title badge and KOS status trails, then attach this branch once.
+        if generation is not None and chat_id:
+            existing = await self._get_session_by_external(chat_id)
+            if _should_reset_session(existing, generation):
+                try:
+                    await self._request_json(
+                        "DELETE",
+                        "/v1/bridge/sessions/by-external",
+                        params={
+                            "source_client": "open_webui",
+                            "external_session_id": chat_id,
+                            "reclaim_activation": "true",
+                        },
+                    )
+                except Exception as exc:
+                    err = str(exc)
+                    await self._emit_status(
+                        __event_emitter__, f"KOS 重置旧挂载失败：{err[:140]}", done=True
+                    )
+                    await self._emit_notification(
+                        __event_emitter__, f"KOS 重置旧挂载失败：{err}", level="error"
+                    )
+                    return {"status": "failed", "error": err, "trace_events": []}
+                erased = await _erase_kos_projection(chat_id, __user__, __event_emitter__)
+                sync_message_ids.extend(erased.get("status_message_ids") or [])
+
         cleared = await _clear_previous_kos_status(chat_id, message_id)
+        if cleared and message_id:
+            sync_message_ids.append(message_id)
 
         result = await self._run_attach(body, __user__, __event_emitter__, __request__, __model__)
 
-        if cleared and message_id:
-            sync = await _status_history_sync(chat_id, message_id, body)
+        if sync_message_ids:
+            sync = await _status_history_sync_many(chat_id, sync_message_ids, body)
             if sync:
                 result = {**result, **sync}
         return result
@@ -580,6 +830,13 @@ class Action:
         session_payload, query_text = _build_session_and_query(body, messages)
         # The host chat title wins over the "first user message[:60]" fallback above.
         await _apply_host_chat_title(session_payload, session_payload["external_session_id"])
+        session_payload["metadata"] = {
+            **(session_payload.get("metadata") or {}),
+            "regeneration_index": await _reply_generation(
+                str(body.get("chat_id") or "").strip(),
+                str(body.get("id") or "").strip(),
+            ),
+        }
         if not query_text:
             await self._emit_notification(__event_emitter__, "当前会话没有可供挂载的对话内容。", level="warning")
             return {"status": "empty", "message": "未找到可供挂载的对话内容。"}

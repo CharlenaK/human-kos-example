@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from kos_engine.bridge.models import (
+    REGENERATION_INDEX_KEY,
     FacetBinding,
     NodeActivationRecord,
     SessionInput,
@@ -211,7 +212,12 @@ class PersonalBridgeDB:
         excerpt = (session.excerpt or session.content_text or session.title).strip()[:280]
         created_at = session.created_at or now
         updated_at = session.updated_at or now
-        meta_json = json.dumps(session.metadata or {}, ensure_ascii=False)
+        session_meta = dict(session.metadata or {})
+        generation_provided = REGENERATION_INDEX_KEY in session_meta
+        # Every DB III session carries the key; null is the "not applicable" default for
+        # clients that have no sibling/regeneration concept.
+        session_meta.setdefault(REGENERATION_INDEX_KEY, None)
+        meta_json = json.dumps(session_meta, ensure_ascii=False)
 
         with self._lock:
             existing = self._con.execute(
@@ -223,10 +229,20 @@ class PersonalBridgeDB:
             ).fetchone()
 
             if existing is not None:
+                existing_meta = {}
+                try:
+                    existing_meta = json.loads(existing["metadata_json"] or "{}")
+                except (TypeError, ValueError):
+                    existing_meta = {}
+                generation_changed = generation_provided and (
+                    existing_meta.get(REGENERATION_INDEX_KEY)
+                    != session_meta.get(REGENERATION_INDEX_KEY)
+                )
                 if (
                     existing["content_sha256"] == content_sha
                     and existing["title"] == session.title
                     and int(existing["turn_count"]) == int(session.turn_count)
+                    and not generation_changed
                 ):
                     return self.get_session(str(existing["session_uid"])), False, "unchanged"
                 self._con.execute(
@@ -260,6 +276,7 @@ class PersonalBridgeDB:
                 session_uid = str(fp_match["session_uid"])
                 # Merge alias info into metadata rather than duplicating mappings
                 old_meta = json.loads(fp_match["metadata_json"] or "{}")
+                old_meta.setdefault(REGENERATION_INDEX_KEY, None)
                 aliases = list(old_meta.get("client_aliases", []))
                 alias_entry = {
                     "source_client": session.source_client,
@@ -394,6 +411,15 @@ class PersonalBridgeDB:
                     ):
                         return str(alias_row["session_uid"])
         return None
+
+    def get_session_by_external(
+        self, source_client: str, external_session_id: str
+    ) -> Optional[SessionRecord]:
+        """Resolve a session by client identity, including R4 alias reconnections."""
+        session_uid = self._find_session_uid(source_client, external_session_id)
+        if session_uid is None:
+            return None
+        return self.get_session(session_uid)
 
     def delete_session(self, session_uid: str, *, reclaim_activation: bool = False) -> Dict[str, Any]:
         """Delete one DB III session plus its facet mappings (idempotent).

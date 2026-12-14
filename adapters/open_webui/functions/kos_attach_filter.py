@@ -1,9 +1,9 @@
 """
 title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
-version: 0.3.0
+version: 0.4.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, and automatic KOS command history stripping from normal LLM turns.
+description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings, and automatic KOS command history stripping from normal LLM turns.
 """
 
 from __future__ import annotations
@@ -49,13 +49,45 @@ _ATTACHED_TITLE_BADGE = "✦ "
 _KOS_STATUS_FLAG = "kos_auto_attach"
 _LEGACY_KOS_STATUS_PREFIXES: Tuple[str, ...] = (
     "KOS 自主挂载",
+    "KOS 自动挂载失败",
     "初筛完成：",
     "单分面检索 ",
     "逐层下钻 ",
     "子树递归 ",
     "已自动挂载",
     "已撤销该会话的 KOS 挂载",
+    "正在校验 L1 节点并写入 DB III",
+    "已撤销挂载：",
+    "DB III 无待清理记录",
+    "请指定要清理的 session_uid",
+    "对账完成：",
+    "无法读取本会话",
+    "当前会话为空",
+    "正在检索 Human KOS",
+    "已注入五维隔离候选池",
+    "已静默预挂载",
+    "Human KOS 会话已挂载",
+    "Human KOS：",
 )
+_KOS_LEGACY_STATUS_RE = re.compile(
+    r"^(?:已挂载 \d+ 个五维锚点至 DB III|发现 \d+ 条待清理会话|"
+    r"已清理 \d+ 条待清理会话|已删除 \d+ 条会话)"
+)
+
+# Receipts make a KOS command idempotent per (chat_id, user_message_id). Open WebUI
+# regenerate creates a new assistant sibling but reuses the same user message, so the
+# Filter sees the /attach* text again. The result text is reused instead of executing
+# the command twice (BUG-19). Guest/receipt text lives on the user message meta; the
+# in-memory cache is the fallback for temporary chats and host-less callers.
+_KOS_COMMAND_RECEIPT_KEY = "kos_command_receipt"
+_REPLAY_FALLBACK_TEXT = (
+    "<details>\n<summary>Human KOS 命令已执行过，重新生成未重复执行</summary>\n\n"
+    "- 为避免重复写入，本次沿用该会话此前的 Human KOS 命令结果。\n"
+    "</details>"
+)
+_COMMAND_RESULTS: "OrderedDict[tuple[str, str], tuple[float, str, str]]" = OrderedDict()
+_COMMAND_RESULTS_TTL_SECONDS = 24 * 60 * 60
+_COMMAND_RESULTS_MAX = 256
 
 _GC_AUTHORITY_NOTE = (
     "该动作已由插件在本次模型调用之前执行完毕（Filter 的 inlet 先于模型运行）。"
@@ -100,6 +132,172 @@ def _strip_model_tools(body: Dict[str, Any]) -> None:
     for key in ("tool_ids", "tools", "tool_servers"):
         if key in body:
             body[key] = [] if isinstance(body[key], list) else None
+
+
+def _body_metadata(body: Dict[str, Any]) -> Dict[str, Any]:
+    metadata = body.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _user_message_id(body: Dict[str, Any]) -> str:
+    metadata = _body_metadata(body)
+    user_message_id = metadata.get("user_message_id")
+    if isinstance(user_message_id, str) and user_message_id:
+        return user_message_id
+    user_message = metadata.get("user_message")
+    if isinstance(user_message, dict) and isinstance(user_message.get("id"), str):
+        return user_message["id"]
+    return ""
+
+
+def _reply_generation(body: Dict[str, Any]) -> Optional[int]:
+    """1-based assistant-sibling ordinal for this request, or None when the client has none.
+
+    Open WebUI sends the current user message (with its childrenIds) in metadata. The first
+    reply is 1, the first regenerated sibling is 2, and so on.
+    """
+    metadata = _body_metadata(body)
+    assistant_id = metadata.get("message_id") or body.get("id")
+    user_message = metadata.get("user_message")
+    if not isinstance(user_message, dict) or not isinstance(assistant_id, str):
+        return None
+    children = user_message.get("childrenIds")
+    if not isinstance(children, list) or assistant_id not in children:
+        return None
+    try:
+        return children.index(assistant_id) + 1
+    except ValueError:
+        return None
+
+
+def _is_side_effecting_command(user_text: str) -> bool:
+    """Commands whose inlet branch writes to DB III or Open WebUI (manual proposal is read-only)."""
+    return bool(
+        _ATTACH_CONFIRM_RE.match(user_text)
+        or _ATTACH_DETACH_RE.match(user_text)
+        or _ATTACH_GC_RE.match(user_text)
+        or _ATTACH_AUTO_RE.match(user_text)
+    )
+
+
+def _prune_command_results() -> None:
+    now = time.time()
+    for key in list(_COMMAND_RESULTS):
+        if now - _COMMAND_RESULTS[key][0] > _COMMAND_RESULTS_TTL_SECONDS:
+            _COMMAND_RESULTS.pop(key, None)
+    while len(_COMMAND_RESULTS) > _COMMAND_RESULTS_MAX:
+        _COMMAND_RESULTS.popitem(last=False)
+
+
+def _memory_command_receipt(chat_id: str, user_message_id: str) -> Optional[Dict[str, str]]:
+    if not chat_id or not user_message_id:
+        return None
+    _prune_command_results()
+    item = _COMMAND_RESULTS.get((chat_id, user_message_id))
+    if not item:
+        return None
+    _, command, text = item
+    return {"command": command, "text": text}
+
+
+def _remember_memory_command_receipt(
+    chat_id: str, user_message_id: str, command: str, text: str
+) -> None:
+    if not chat_id or not user_message_id:
+        return
+    _COMMAND_RESULTS[(chat_id, user_message_id)] = (time.time(), command, text)
+    _COMMAND_RESULTS.move_to_end((chat_id, user_message_id))
+    _prune_command_results()
+
+
+async def _host_command_receipt(chat_id: str, user_message_id: str) -> Optional[Dict[str, Any]]:
+    if not chat_id or not user_message_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return None
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        message = await Chats.get_message_by_id_and_message_id(chat_id, user_message_id)
+    except Exception:
+        return None
+    if not isinstance(message, dict):
+        return None
+    meta = message.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    receipt = meta.get(_KOS_COMMAND_RECEIPT_KEY)
+    return receipt if isinstance(receipt, dict) else None
+
+
+async def _load_command_receipt(
+    chat_id: str, user_message_id: str
+) -> Optional[Dict[str, Any]]:
+    receipt = await _host_command_receipt(chat_id, user_message_id)
+    if receipt is None:
+        receipt = _memory_command_receipt(chat_id, user_message_id)
+    return receipt
+
+
+async def _save_command_receipt(
+    chat_id: str, user_message_id: str, command: str, text: str
+) -> None:
+    _remember_memory_command_receipt(chat_id, user_message_id, command, text)
+    if not chat_id or not user_message_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        message = await Chats.get_message_by_id_and_message_id(chat_id, user_message_id)
+        if not isinstance(message, dict):
+            return
+        meta = dict(message.get("meta") or {})
+        meta[_KOS_COMMAND_RECEIPT_KEY] = {"command": command, "text": text}
+        await Chats.upsert_message_to_chat_by_id_and_message_id(
+            chat_id, user_message_id, {"meta": meta}
+        )
+    except Exception:
+        return
+
+
+async def _previous_sibling_text(chat_id: str, body: Dict[str, Any]) -> Optional[str]:
+    """Text of the most recent older assistant sibling, used for pre-receipt command turns."""
+    metadata = _body_metadata(body)
+    assistant_id = metadata.get("message_id") or body.get("id")
+    user_message = metadata.get("user_message")
+    if not isinstance(user_message, dict) or not isinstance(assistant_id, str):
+        return None
+    children = user_message.get("childrenIds")
+    if not isinstance(children, list) or assistant_id not in children:
+        return None
+    try:
+        current_index = children.index(assistant_id)
+    except ValueError:
+        return None
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    for sibling_id in reversed(children[:current_index]):
+        if not isinstance(sibling_id, str) or not sibling_id:
+            continue
+        try:
+            message = await Chats.get_message_by_id_and_message_id(chat_id, sibling_id)
+        except Exception:
+            return None
+        if isinstance(message, dict):
+            text = _content_to_text(message.get("content", ""))
+            if text:
+                return text
+    return None
+
+
+def _shape_deterministic_replay(body: Dict[str, Any], note: str) -> Dict[str, Any]:
+    _strip_model_tools(body)
+    body["messages"] = [
+        {"role": "system", "content": f"[Human KOS] {note} 请只回复“已沿用”。"},
+        {"role": "user", "content": "OK"},
+    ]
+    body["max_tokens"] = 16
+    return body
 
 
 async def _host_chat_title(chat_id: str) -> Optional[str]:
@@ -480,7 +678,9 @@ def _is_kos_status_entry(entry: Any) -> bool:
     description = entry.get("description")
     if not isinstance(description, str):
         return False
-    return any(description.startswith(prefix) for prefix in _LEGACY_KOS_STATUS_PREFIXES)
+    return any(
+        description.startswith(prefix) for prefix in _LEGACY_KOS_STATUS_PREFIXES
+    ) or bool(_KOS_LEGACY_STATUS_RE.match(description))
 
 
 def _revocation_note(mappings_removed: int) -> str:
@@ -691,7 +891,16 @@ class Filter:
         done: bool = True,
     ) -> None:
         if emitter is not None:
-            await emitter({"type": "status", "data": {"description": description, "done": done}})
+            await emitter(
+                {
+                    "type": "status",
+                    "data": {
+                        "description": description,
+                        "done": done,
+                        _KOS_STATUS_FLAG: True,
+                    },
+                }
+            )
 
     async def _emit_message(
         self,
@@ -725,6 +934,85 @@ class Filter:
 
     async def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return await self._request_json("POST", path, json=payload)
+
+    async def _get_session_by_external(self, chat_id: str) -> Optional[Dict[str, Any]]:
+        if not chat_id:
+            return None
+        try:
+            result = await self._request_json(
+                "GET",
+                "/v1/bridge/sessions/by-external",
+                params={"source_client": "open_webui", "external_session_id": chat_id},
+            )
+        except Exception:
+            return None
+        return result if isinstance(result, dict) else None
+
+    async def _emit_inherited_mount_status(
+        self,
+        chat_id: str,
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+    ) -> None:
+        session = await self._get_session_by_external(chat_id)
+        if not isinstance(session, dict):
+            return
+        mappings = [m for m in (session.get("mappings") or []) if isinstance(m, dict)]
+        if not mappings:
+            return
+        facets = {str(m.get("facet_type") or "").strip().upper() for m in mappings}
+        facets.discard("")
+        labels = " · ".join(
+            f"{m.get('facet_type')}:{m.get('canonical_label') or m.get('node_id')}"
+            for m in mappings[:5]
+        )
+        if len(mappings) > 5:
+            labels += f" 等 {len(mappings)} 项"
+        description = (
+            f"Human KOS 会话已挂载（{len(facets)} 维 · {len(mappings)} 锚点，重新生成继承）"
+            + (f"：{labels}" if labels else "")
+        )
+        await self._emit_status(emitter, description, done=True)
+
+    async def _maybe_reuse_command_result(
+        self,
+        body: Dict[str, Any],
+        chat_id: str,
+        user_message_id: str,
+        user_text: str,
+        generation: Optional[int],
+        emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+    ) -> Optional[Dict[str, Any]]:
+        if not _is_side_effecting_command(user_text):
+            return None
+        receipt = await _load_command_receipt(chat_id, user_message_id)
+        text: Optional[str] = None
+        if isinstance(receipt, dict):
+            if str(receipt.get("command") or "") != user_text:
+                # The user edited the command in place; this is a new command, not a replay.
+                return None
+            candidate = str(receipt.get("text") or "").strip()
+            text = candidate or _REPLAY_FALLBACK_TEXT
+        elif generation is not None and generation > 1:
+            # Pre-fix command turns have no receipt; reuse the older sibling's deterministic text.
+            text = await _previous_sibling_text(chat_id, body) or _REPLAY_FALLBACK_TEXT
+            await _save_command_receipt(chat_id, user_message_id, user_text, text)
+        else:
+            return None
+        _remember_deterministic_text(chat_id, text)
+        await self._emit_status(
+            emitter, "Human KOS：重新生成沿用上次命令结果，未重复执行", done=True
+        )
+        return _shape_deterministic_replay(body, "本回合的 /attach* 命令此前已执行，本次重新生成不会重复执行。")
+
+    async def _record_command_receipt(
+        self, chat_id: str, user_message_id: str, user_text: str
+    ) -> None:
+        if not chat_id or not user_message_id:
+            return
+        item = _DETERMINISTIC_PENDING.get(chat_id)
+        if not item:
+            return
+        await _save_command_receipt(chat_id, user_message_id, user_text, item[1])
 
     def _build_session_and_query(
         self,
@@ -766,6 +1054,7 @@ class Filter:
             "title": title,
             "content_text": transcript or query_text,
             "turn_count": len(cleaned) or 1,
+            "metadata": {"regeneration_index": _reply_generation(body)},
         }
         return session_payload, query_text
 
@@ -1401,6 +1690,25 @@ class Filter:
         if not user_text:
             return body
 
+        metadata = _body_metadata(body)
+        chat_id = str(body.get("chat_id") or metadata.get("chat_id") or "")
+        user_message_id = _user_message_id(body)
+        generation = _reply_generation(body)
+
+        # 0. Regenerated /attach* command turn: reuse the prior result instead of replaying
+        # the DB III / tag / detach / gc side effects (BUG-19).
+        if _is_side_effecting_command(user_text):
+            reused = await self._maybe_reuse_command_result(
+                body,
+                chat_id,
+                user_message_id,
+                user_text,
+                generation,
+                __event_emitter__,
+            )
+            if reused is not None:
+                return reused
+
         # 1. Manual confirmation commit: /attach confirm FACET:node_id ...
         m_confirm = _ATTACH_CONFIRM_RE.match(user_text)
         if m_confirm:
@@ -1448,6 +1756,7 @@ class Filter:
                 + "\n</details>"
             )
             _remember_deterministic_text(chat_id, collapsible)
+            await self._record_command_receipt(chat_id, user_message_id, user_text)
             await self._emit_status(__event_emitter__, f"已挂载 {len(applied)} 个五维锚点至 DB III{tag_suffix}", done=True)
             _strip_model_tools(body)
             return body
@@ -1457,6 +1766,7 @@ class Filter:
         if m_detach:
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
             await self._handle_detach(__event_emitter__, messages, chat_id, __user__)
+            await self._record_command_receipt(chat_id, user_message_id, user_text)
             _strip_model_tools(body)
             return body
 
@@ -1465,6 +1775,7 @@ class Filter:
         if m_gc:
             chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
             await self._handle_gc(m_gc.group(1) or "", __event_emitter__, messages, chat_id, __user__)
+            await self._record_command_receipt(chat_id, user_message_id, user_text)
             _strip_model_tools(body)
             return body
 
@@ -1494,7 +1805,7 @@ class Filter:
         # 4. Default zero-friction autonomous attach: /attach [optional focus hint]
         m_auto = _ATTACH_AUTO_RE.match(user_text)
         if m_auto:
-            return await self._handle_auto_attach(
+            result = await self._handle_auto_attach(
                 focus_hint=(m_auto.group(1) or "").strip(),
                 body=body,
                 messages=messages,
@@ -1503,9 +1814,10 @@ class Filter:
                 request=__request__,
                 model=__model__,
             )
+            await self._record_command_receipt(chat_id, user_message_id, user_text)
+            return result
 
         # 5. Normal conversation turn: strip historical KOS command pairs so KOS ops stay session-unrelated.
-        chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "")
         # A mount deleted outside Open WebUI (e.g. the /map workbench) leaves its tags and
         # status trail behind; the next turn in that chat revokes the stale projection.
         try:
@@ -1517,6 +1829,12 @@ class Filter:
             if stripped:
                 body["messages"] = stripped
                 messages = stripped
+
+        # A regenerated sibling is a new assistant message for the same mounted session.
+        # Open WebUI does not copy per-message statusHistory, so show the session-level mount
+        # summary here instead of making the user think the mount was lost (BUG-20).
+        if generation is not None and generation > 1:
+            await self._emit_inherited_mount_status(chat_id, __event_emitter__)
 
         if self.valves.auto_premount:
             proposal = await self._post_json(

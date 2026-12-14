@@ -226,6 +226,18 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 
 > 无论自主挂载还是手工确认，写入都由适配器注入权威 `(source_client, external_session_id)` 并经 L1 存在性与分面校验，写库只发生一次；所有挂载记录均可随时在 `/map` 工作台审计或撤销。
 
+### 4.3.1 重新生成（Regenerate）与会话挂载
+
+Open WebUI 的「重新生成」是为同一条 user message 新建一个 assistant 兄弟消息：旧回复保留、`currentId` 指向新回复、同一 user message 的 `childrenIds` 递增。会话级状态（DB III 记录、KOS 标签、可选标题徽章）不会因为重新生成而消失，但 **`StatusHistory` 是消息级字段**，旧消息上的挂载摘要不会自动复制到新消息。
+
+适配器的处理：
+
+- **普通回复重新生成**：新兄弟消息会显示一条「Human KOS 会话已挂载（…，重新生成继承）」状态；不会重新执行挂载。
+- **`/attach*` 命令回合重新生成**：Filter 会复用该 user message 首次执行时保存的确定性结果（`meta.kos_command_receipt`），不会再次执行 `/attach`、`/attach confirm`、`/attach detach` 或 `/attach gc` 的写操作（`BUG-19`）。
+- **对新生成的 sibling 点击 Auto-Attach Action**：若会话已有挂载，适配器会先删除旧 DB III 记录、移除 KOS 标签与标题徽章、清除该会话所有消息上的 KOS 状态，然后按当前分支重新挂载一次（`FEAT-23`）。DB III 每条会话在 `metadata.regeneration_index` 记录本次挂载对应的 sibling 序号：1 = 首个回复，2 = 第一个重新生成 sibling，依此类推；没有 sibling 概念的客户端默认 `null`（不适用）。
+
+> 目前挂载仍属于整条会话，而不是某个 turn／sibling；改为 turn 级挂载是后续讨论中的破坏性变更，尚未实现。
+
 ### 4.4 用 Action 按钮看地图
 
 任意一条模型回复的工具栏里，会多出一个 **Human KOS Topological Explore Action** 按钮。点它会：

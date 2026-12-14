@@ -8,6 +8,12 @@ from pydantic import BaseModel, Field
 
 from kos_engine.core.models import FacetCandidate, FacetType, LicenseBoundaryReport
 
+# DB III session metadata key that records which regenerated reply produced the mount.
+# Open WebUI writes the 1-based assistant-sibling ordinal (1 = first reply, 2 = first
+# regenerated sibling, ...). Clients without a sibling concept leave it null, meaning
+# "not applicable". It lives inside the JSON metadata so DB III schema stays additive.
+REGENERATION_INDEX_KEY = "regeneration_index"
+
 
 class SessionInput(BaseModel):
     source_client: str = Field(..., description="Client identifier, e.g. 'open_webui', 'cherry_studio', 'cli'")
