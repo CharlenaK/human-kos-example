@@ -131,3 +131,18 @@ def test_pack_ids_are_file_names_never_paths(ext_dir: Path) -> None:
                 ws.attach_extension(bad)
         with pytest.raises(FileNotFoundError):
             ws.attach_extension("never_built")
+
+def test_local_only_dir_beside_the_core_is_a_second_extension_root(tmp_path: Path) -> None:
+    """`human_kos_ext` and `local_only_ext` are both mountable on the same map."""
+    _make_core(tmp_path / "human_kos_core.sqlite")
+    ext = tmp_path / "human_kos_ext"
+    local = tmp_path / "local_only_ext"
+    ext.mkdir()
+    local.mkdir()
+    _make_pack(ext / "beta.sqlite")
+    _make_pack(local / "alpha_local.sqlite", local_only=True, label_zh="局部词表", label_en="LOCAL")
+    with KosWorkspace.open_workspace(tmp_path / "human_kos_core.sqlite", ext, allow_local_only=True) as ws:
+        assert ws.ext_dirs == [ext.resolve(), local.resolve()]
+        assert ws.list_available_extensions() == ["beta", "alpha_local"]
+        assert ws.get_pack_labels()["alpha_local"] == "【局部词表（LOCAL）】"
+        assert ws.attach_extension("alpha_local").local_only is True

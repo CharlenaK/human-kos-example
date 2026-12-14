@@ -99,6 +99,17 @@ _EXT_PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _RESERVED_PACK_IDS = frozenset({"core"})
 
 
+def _attached_database_limit(con: sqlite3.Connection) -> int:
+    """How many extension packs one connection can hold at once (SQLite compile limit)."""
+    getlimit = getattr(con, "getlimit", None)
+    if getlimit is None:
+        return 10
+    try:
+        return int(getlimit(sqlite3.SQLITE_LIMIT_ATTACHED))
+    except Exception:
+        return 10
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -136,6 +147,11 @@ class KosWorkspace:
             sibling = self.core_path.parent / "human_kos_ext"
             self.ext_dir = sibling if sibling.is_dir() else None
 
+        # Every directory packs can be mounted from, primary first. Distributable packs
+        # live in `human_kos_ext`; packs that must never ship live beside the core in
+        # `local_only_ext`. Both are mountable on the same map, and neither needs the
+        # engine to know what is inside.
+
         self.allow_local_only = allow_local_only
         self._lock = threading.RLock()
         self._encoder = OnnxE5Encoder(Path(model_dir).resolve() if model_dir else None)
@@ -151,6 +167,12 @@ class KosWorkspace:
         # Core's flat-IC tiers, computed on first viewport query (84k rows, ~15 ms) so
         # opening a workspace in a test does not pay for it up front.
         self._core_flat_ic_tiers: Optional[Tuple[int, ...]] = None
+        self.ext_dirs: List[Path] = []
+        if self.ext_dir is not None:
+            self.ext_dirs.append(self.ext_dir)
+        local_only_dir = self.core_path.parent / "local_only_ext"
+        if local_only_dir.is_dir() and local_only_dir not in self.ext_dirs:
+            self.ext_dirs.append(local_only_dir)
         # (file name -> (mtime_ns, size, is_pack)) so /v1/meta does not reopen every
         # extension file on each render; a rebuilt pack changes both mtime and size.
         self._ext_scan_cache: Dict[str, Tuple[int, int, bool]] = {}
@@ -210,15 +232,20 @@ class KosWorkspace:
         core's reserved file name is skipped instead of surfacing a chip that cannot
         be mounted.
         """
-        if self.ext_dir is None or not self.ext_dir.is_dir():
-            return []
         found: List[str] = []
-        for path in sorted(self.ext_dir.glob("*.sqlite")):
-            pack_id = path.stem
-            if pack_id in _RESERVED_PACK_IDS or not _EXT_PACK_ID_RE.match(pack_id):
+        seen: set[str] = set()
+        for directory in self.ext_dirs:
+            if not directory.is_dir():
                 continue
-            if self._is_pack_file(path):
-                found.append(pack_id)
+            for path in sorted(directory.glob("*.sqlite")):
+                pack_id = path.stem
+                if pack_id in _RESERVED_PACK_IDS or not _EXT_PACK_ID_RE.match(pack_id):
+                    continue
+                if pack_id in seen:
+                    continue
+                if self._is_pack_file(path):
+                    seen.add(pack_id)
+                    found.append(pack_id)
         return found
 
     def _is_pack_file(self, path: Path) -> bool:
@@ -228,21 +255,27 @@ class KosWorkspace:
         except OSError:
             return False
         key = (stat.st_mtime_ns, stat.st_size)
-        cached = self._ext_scan_cache.get(path.name)
+        cached = self._ext_scan_cache.get(str(path))
         if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
             return cached[2]
         ok = False
         try:
             con = sqlite3.connect(_to_readonly_sqlite_uri(path), uri=True)
             try:
-                ok = con.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kos_nodes'"
-                ).fetchone() is not None
+                names = {
+                    str(row[0])
+                    for row in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                # Two pack shapes exist: concept packs (`kos_nodes`) and the alias-bridge
+                # pack (`cn_relations` + `cn_alias`). Anything else is not a pack.
+                ok = "kos_nodes" in names or {"cn_relations", "cn_alias"} <= names
             finally:
                 con.close()
         except sqlite3.Error:
             ok = False
-        self._ext_scan_cache[path.name] = (key[0], key[1], ok)
+        self._ext_scan_cache[str(path)] = (key[0], key[1], ok)
         return ok
 
     def _ext_pack_path(self, pack_id: str) -> Path:
@@ -253,9 +286,13 @@ class KosWorkspace:
             )
         if pack_id in _RESERVED_PACK_IDS:
             raise ValueError(f"'{pack_id}' is the bound core database, not an extension pack")
-        if self.ext_dir is None:
+        if not self.ext_dirs:
             raise FileNotFoundError("Extension directory ext_dir is not configured")
-        return (self.ext_dir / f"{pack_id}.sqlite").resolve()
+        for directory in self.ext_dirs:
+            candidate = directory / f"{pack_id}.sqlite"
+            if candidate.is_file():
+                return candidate.resolve()
+        return (self.ext_dirs[0] / f"{pack_id}.sqlite").resolve()
 
     def _verify_manifest_sha256(self, file_path: Path) -> bool:
         manifest_path = self.core_path.parent / "MANIFEST.json"
@@ -345,6 +382,13 @@ class KosWorkspace:
         with self._lock:
             if pack_id in self._attached:
                 return self._attached[pack_id]
+            limit = _attached_database_limit(self._con)
+            if len(self._attached) >= limit:
+                raise RuntimeError(
+                    f"Attachment limit reached: this SQLite build allows {limit} attached "
+                    f"databases and {len(self._attached)} pack(s) are mounted; detach one "
+                    "before mounting another."
+                )
 
             alias = f"ext_{pack_id}"
             uri = _to_readonly_sqlite_uri(pack_path)
