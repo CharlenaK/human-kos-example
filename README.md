@@ -130,6 +130,8 @@ Now open **[`http://127.0.0.1:8787/map`](http://127.0.0.1:8787/map)** in your br
 
 *(Docker note: if Open WebUI runs in a container, start the engine with `--host 0.0.0.0` so the container can reach it.)*
 
+> **One engine instance per machine.** `serve` and `mcp` are the two roles of one KOS instance. The first role to start fixes the shared L1 binding (core, extension directory, model, DB III and the local-only switch); the other joins it regardless of start order. A second `serve` or `mcp` is refused, and an explicit option that disagrees with the live binding (for example a different `--core`) is refused instead of silently opening another database. A runtime rebind from `/map` is followed by the running MCP role. Stop both roles before intentionally switching to a different base. The live record lives under the workspace's `.kos_local/runtime`; machine-wide role locks (Windows named mutexes, POSIX per-user locks) refuse a second role even from another checkout. Start both roles from the same checkout — a role from another checkout is refused rather than borrowing this binding.
+
 ---
 
 ## 🔌 Connecting to Open WebUI (Optional)
@@ -138,7 +140,7 @@ Want to use `/attach`, the embedded 2D map tab, and scheduled weekly briefings d
 
 Because this kit connects purely through Open WebUI's official extension points (**MCP + MCP Apps + Python Functions + Automations**), you do **not** need to fork or rebuild Open WebUI. Follow the step-by-step setup guide in [`docs/OPEN_WEBUI_GUIDE.md`](./docs/OPEN_WEBUI_GUIDE.md).
 
-In short: (1) run `kos-engine serve`; (2) run `kos-engine mcp --transport streamable-http --port 8788`; (3) add an **MCP Streamable HTTP** tool server and import the two Python functions in Open WebUI; (4) attach the tool server to a model so the assistant can open the map.
+In short: (1) run `kos-engine serve`; (2) run `kos-engine mcp --transport streamable-http --port 8788`; (3) add an **MCP Streamable HTTP** tool server and import the two Python functions in Open WebUI; (4) attach the tool server to a model so the assistant can open the map. These two commands are two roles of one instance: whichever starts first sets the L1 core, and the other joins it (see the single-instance note in Step 3). Start both from the same checkout; do not start a second `serve`/`mcp` or pass a conflicting `--core`.
 
 > Docker gotcha: when Open WebUI lives in a container, reach the engine at `host.docker.internal` and start the MCP server with `--allow-host host.docker.internal:8788`.
 

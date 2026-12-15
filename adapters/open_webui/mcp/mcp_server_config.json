@@ -24,7 +24,8 @@
       "notes": [
         "默认端口 8788；不要用 8000，Open Terminal 默认占用 8000。",
         "--api-origin 填「你的浏览器」能访问到的 kos-engine 地址（MCP App 地图在浏览器里取数）。",
-        "Open WebUI 跑在 Docker Desktop 里时：客户端地址用 host.docker.internal，服务端加 --allow-host host.docker.internal:8788，否则会收到 421。"
+        "Open WebUI 跑在 Docker Desktop 里时：客户端地址用 host.docker.internal，服务端加 --allow-host host.docker.internal:8788，否则会收到 421。",
+        "serve 与 mcp 是同一个 KOS 实例的两个角色：同一台机器各只允许一个。先启动者确定 L1 绑定，后启动者自动加入；两者必须从同一个 checkout 启动；若显式传入不同的 --core／--ext-dir 会被拒绝。不要为了再起一个实例而改 --host／--port。"
       ]
     },
     {

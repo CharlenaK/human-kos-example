@@ -34,6 +34,8 @@
 
    Open WebUI 跑在 Docker 里时，再加 `--allow-host host.docker.internal:8788`，否则会收到 HTTP 421。
 
+   > `serve` 与 `mcp` 是同一个 KOS 实例的两个角色：先启动的角色确定 L1 绑定，后启动的角色（上面的 `mcp` 命令没有传 `--core`）会自动加入；再启动一个 `serve` 或 `mcp` 会被拒绝。两者必须从同一个 checkout 启动，来自另一个 checkout 的角色会被拒绝。要切换核心库，先停止两个角色再启动，或在 `/map` 中重绑（运行中的 MCP 会自动跟随）。详见 [`kos_engine/README.md`](../../kos_engine/README.md) 的“Single Instance & Shared L1 Binding”。
+
 3. **在 Open WebUI 加连接**：管理员面板 → 设置 → 扩展功能 → 外部工具服务器 → 添加连接 → 类型选 **MCP 流式 HTTP**，认证方式选 **无身份验证**。URL 用 `http://127.0.0.1:8788/mcp`（Docker 部署用 `http://host.docker.internal:8788/mcp`）。
 
 4. **导入四个 Function**：管理员面板 → 函数 → 创建 → 粘贴（或「从链接导入」）四个 `.py` 文件（`kos_auto_attach_action.py`、`kos_attach_filter.py`、`kos_explore_action.py`、`kos_chat_delete_sync.py`），并打开「已启用」。其中 `kos_chat_delete_sync.py` 是 **Event** 型：粘贴后自动识别，启用即对所有用户生效，不需要挂到模型上。

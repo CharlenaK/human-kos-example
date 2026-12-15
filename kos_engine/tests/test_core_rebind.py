@@ -75,7 +75,13 @@ def test_rebind_core_endpoint_swaps_workspace_and_persists(tmp_path: Path) -> No
     ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
     bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
     settings = tmp_path / "engine_settings.json"
-    app = create_app(ws, bridge, settings_path=settings)
+    runtime_updates: list[tuple[Path, Path | None, bool]] = []
+    app = create_app(
+        ws,
+        bridge,
+        settings_path=settings,
+        on_rebind=lambda core, ext, allow: runtime_updates.append((core, ext, allow)),
+    )
     client = TestClient(app)
     core_before = ws.get_meta().core_node_count
     try:
@@ -88,6 +94,9 @@ def test_rebind_core_endpoint_swaps_workspace_and_persists(tmp_path: Path) -> No
         assert body["ok"] is True
         assert Path(body["core_path"]) == L1_CORE.resolve()
         assert body["persisted"] is True
+        assert body["runtime_binding_updated"] is True
+        assert body["runtime_binding_error"] is None
+        assert runtime_updates == [(L1_CORE.resolve(), L1_EXT_DIR.resolve(), False)]
         assert body["meta"]["core_node_count"] == core_before
         assert json.loads(settings.read_text(encoding="utf-8"))["core_path"] == str(L1_CORE.resolve())
 

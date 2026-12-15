@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -14,6 +16,15 @@ from kos_engine.bridge.importers.cherry_studio import import_cherry_studio_backu
 from kos_engine.bridge.importers.open_webui import import_open_webui_export
 from kos_engine.config import EngineConfig
 from kos_engine.core.workspace import KosWorkspace
+from kos_engine.runtime_instance import (
+    ExplicitSelection,
+    InstanceBinding,
+    InstanceLease,
+    InstanceSnapshot,
+    RefreshingWorkspace,
+    RuntimeInstance,
+    RuntimeInstanceError,
+)
 
 
 def _transport_security(args: argparse.Namespace):
@@ -46,6 +57,72 @@ def _transport_security(args: argparse.Namespace):
         enable_dns_rebinding_protection=True,
         allowed_hosts=sorted(set(allowed_hosts)),
         allowed_origins=sorted(set(allowed_origins)),
+    )
+
+
+def _runtime_binding(cfg: EngineConfig) -> InstanceBinding:
+    return InstanceBinding(
+        core_path=cfg.core_path,
+        ext_dir=cfg.ext_dir,
+        model_dir=cfg.model_dir,
+        bridge_db_path=cfg.bridge_db_path,
+        allow_local_only=cfg.allow_local_only,
+    )
+
+
+def _explicit_selection(args: argparse.Namespace) -> ExplicitSelection:
+    """Record only values the caller intentionally chose (CLI flag or environment)."""
+    return ExplicitSelection(
+        core_path=bool(args.core or os.environ.get("KOS_CORE_DB")),
+        ext_dir=bool(args.ext_dir or os.environ.get("KOS_EXT_DIR")),
+        model_dir=bool(args.model_dir or os.environ.get("KOS_E5_MODEL_DIR")),
+        bridge_db_path=bool(args.bridge_db or os.environ.get("KOS_BRIDGE_DB")),
+        allow_local_only=bool(args.allow_local_only),
+    )
+
+
+def _apply_binding(cfg: EngineConfig, binding: InstanceBinding) -> EngineConfig:
+    return replace(
+        cfg,
+        core_path=binding.core_path,
+        ext_dir=binding.ext_dir,
+        model_dir=binding.model_dir,
+        bridge_db_path=binding.bridge_db_path,
+        allow_local_only=binding.allow_local_only,
+    )
+
+
+def _role_metadata(args: argparse.Namespace, cfg: EngineConfig) -> dict:
+    if args.command == "serve":
+        return {"host": cfg.host, "port": cfg.port}
+    return {
+        "transport": args.transport,
+        "host": args.host if args.transport == "streamable-http" else None,
+        "port": args.port if args.transport == "streamable-http" else None,
+        "api_origin": args.api_origin,
+    }
+
+
+def _join_instance(args: argparse.Namespace, cfg: EngineConfig) -> tuple[InstanceLease, InstanceSnapshot]:
+    runtime_root = cfg.settings_path.parent / "runtime" if cfg.settings_path is not None else None
+    runtime = RuntimeInstance(runtime_root=runtime_root)
+    lease, snapshot = runtime.join(
+        args.command,
+        _runtime_binding(cfg),
+        _explicit_selection(args),
+        metadata=_role_metadata(args, cfg),
+    )
+    return lease, snapshot
+
+
+def _print_runtime_status(lease: InstanceLease, snapshot: InstanceSnapshot) -> None:
+    binding = snapshot.binding
+    state = "joined existing" if lease.joined else "created"
+    print(
+        f"[kos-engine] instance={lease.instance_id} role={lease.role} {state} "
+        f"binding core={binding.core_path} ext={binding.ext_dir or '-'} "
+        f"allow_local_only={binding.allow_local_only}",
+        file=sys.stderr,
     )
 
 
@@ -168,50 +245,73 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         allow_local_only=args.allow_local_only,
     )
 
+    lease: Optional[InstanceLease] = None
+    if args.command in {"serve", "mcp"}:
+        try:
+            lease, snapshot = _join_instance(args, cfg)
+        except RuntimeInstanceError as exc:
+            print(f"[kos-engine] {exc}", file=sys.stderr)
+            return 1
+        cfg = _apply_binding(cfg, snapshot.binding)
+        _print_runtime_status(lease, snapshot)
+
     if args.command == "serve":
         import uvicorn
 
         from kos_engine.api.http_app import create_app
 
-        ws = KosWorkspace.open_workspace(
-            cfg.core_path, cfg.ext_dir, model_dir=cfg.model_dir, allow_local_only=cfg.allow_local_only
-        )
-        bridge = PersonalBridgeDB(cfg.bridge_db_path)
-        app = create_app(
-            ws,
-            bridge,
-            static_map_dir=cfg.static_map_dir,
-            settings_path=cfg.settings_path,
-        )
+        if lease is None:  # pragma: no cover - defensive; join above always succeeds here
+            return 1
+        workspace = None
+        bridge = None
         try:
+            workspace = KosWorkspace.open_workspace(
+                cfg.core_path, cfg.ext_dir, model_dir=cfg.model_dir, allow_local_only=cfg.allow_local_only
+            )
+            bridge = PersonalBridgeDB(cfg.bridge_db_path)
+            app = create_app(
+                workspace,
+                bridge,
+                static_map_dir=cfg.static_map_dir,
+                settings_path=cfg.settings_path,
+                on_rebind=lease.update_binding,
+            )
             uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
         finally:
-            bridge.close()
-            ws.close()
+            if bridge is not None:
+                bridge.close()
+            if workspace is not None:
+                workspace.close()
+            lease.close()
         return 0
 
     if args.command == "mcp":
         from kos_engine.api.mcp_server import create_mcp_server
 
-        ws = KosWorkspace.open_workspace(
-            cfg.core_path, cfg.ext_dir, model_dir=cfg.model_dir, allow_local_only=cfg.allow_local_only
-        )
-        bridge = PersonalBridgeDB(cfg.bridge_db_path)
-        mcp = create_mcp_server(
-            ws, bridge, api_origin=args.api_origin, static_map_dir=cfg.static_map_dir
-        )
-        run_kwargs: dict = {}
-        if args.transport == "streamable-http":
-            run_kwargs["host"] = args.host
-            run_kwargs["port"] = args.port
-            transport_security = _transport_security(args)
-            if transport_security is not None:
-                run_kwargs["transport_security"] = transport_security
+        if lease is None:  # pragma: no cover - defensive; join above always succeeds here
+            return 1
+        workspace = None
+        bridge = None
         try:
+            workspace = RefreshingWorkspace(lease)
+            bridge = PersonalBridgeDB(cfg.bridge_db_path)
+            mcp = create_mcp_server(
+                workspace, bridge, api_origin=args.api_origin, static_map_dir=cfg.static_map_dir
+            )
+            run_kwargs: dict = {}
+            if args.transport == "streamable-http":
+                run_kwargs["host"] = args.host
+                run_kwargs["port"] = args.port
+                transport_security = _transport_security(args)
+                if transport_security is not None:
+                    run_kwargs["transport_security"] = transport_security
             mcp.run(transport=args.transport, **run_kwargs)
         finally:
-            bridge.close()
-            ws.close()
+            if bridge is not None:
+                bridge.close()
+            if workspace is not None:
+                workspace.close()
+            lease.close()
         return 0
 
     if args.command == "import-cherry":

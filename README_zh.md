@@ -131,6 +131,8 @@ uv run kos-engine --core <你的路径>/my-kos-data/human_kos_core.sqlite serve 
 > 小提示 2：如果不额外下载语义向量模型，本应用会自动启用极速离线关键词检索（毫秒级响应）；若希望同时开启跨语言语义混合检索，可下载免费的 `intfloat/multilingual-e5-small` ONNX 模型并在启动时附加 `--model-dir <模型文件夹路径>`。
 >
 > 小提示 3：如果 Open WebUI 跑在 Docker 里，启动时加 `--host 0.0.0.0`，容器才连得进来（详见接入指南）。
+>
+> 小提示 4：**一台机器只运行一个 KOS 实例。** `serve` 与 `mcp` 是同一个实例的两个角色：先启动的角色确定共享的 L1 绑定（核心库、扩展包目录、模型、DB III 与 `local_only` 开关），后启动的角色无论先后都会加入它；再启动一个 `serve` 或 `mcp` 会被拒绝。后启动的角色若显式传入不同的 `--core`／`--ext-dir` 等，会直接报冲突退出，而不是悄悄换库。`/map` 的运行时重绑会被正在运行的 MCP 角色跟随。要切换核心库，应先停止两个角色再启动。实时记录位于工作区的 `.kos_local/runtime`；机器级角色锁（Windows 命名互斥体／POSIX 每用户锁）会阻止来自另一个 checkout 的第二个角色。请从同一个 checkout 启动 `serve` 与 `mcp`——来自其他 checkout 的角色会被拒绝，而不是借用当前绑定。
 
 ---
 
@@ -144,6 +146,8 @@ uv run kos-engine --core <你的路径>/my-kos-data/human_kos_core.sqlite serve 
 2. 起 MCP 服务：`uv run kos-engine mcp --transport streamable-http --port 8788 ...`
 3. 在 Open WebUI 里加一个「MCP 流式 HTTP」连接，再导入两个 Python 函数；
 4. 把工具挂到模型上，就能在对话里开地图了。
+
+> 前两条命令是同一个实例的两个角色：谁先启动，谁确定核心库；另一条未显式指定时会自动跟随。请从同一个 checkout 启动两者；不要启动第二个 `serve`／`mcp`，也不要传入不同的 `--core`。
 
 > Docker 部署有一个坑：Open WebUI 在容器里，要用 `host.docker.internal` 才能访问你电脑上的 `kos-engine`，并且 MCP 服务启动时要加 `--allow-host host.docker.internal:8788`。
 

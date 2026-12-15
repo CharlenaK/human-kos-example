@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -206,6 +206,7 @@ def create_app(
     *,
     static_map_dir: Optional[Path] = None,
     settings_path: Optional[Path] = None,
+    on_rebind: Optional[Callable[[Path, Optional[Path], bool], None]] = None,
 ) -> FastAPI:
     # Routes below keep using the name `workspace`; the slot lets
     # POST /v1/engine/rebind-core point them at another core database without rebuilding
@@ -324,6 +325,18 @@ def create_app(
             except Exception as exc:
                 persist_error = str(exc)
 
+        # Publish the live binding so an already-running MCP role follows the
+        # serve role even when the two were started as separate processes.
+        runtime_binding_updated: Optional[bool] = None
+        runtime_binding_error: Optional[str] = None
+        if on_rebind is not None:
+            try:
+                on_rebind(new_workspace.core_path, new_workspace.ext_dir, req.allow_local_only)
+                runtime_binding_updated = True
+            except Exception as exc:
+                runtime_binding_updated = False
+                runtime_binding_error = str(exc)
+
         meta = workspace.get_meta()
         return {
             "ok": True,
@@ -331,6 +344,8 @@ def create_app(
             "ext_dir": str(new_workspace.ext_dir) if new_workspace.ext_dir else None,
             "persisted": persisted,
             "persist_error": persist_error,
+            "runtime_binding_updated": runtime_binding_updated,
+            "runtime_binding_error": runtime_binding_error,
             "meta": meta.model_dump(),
         }
 

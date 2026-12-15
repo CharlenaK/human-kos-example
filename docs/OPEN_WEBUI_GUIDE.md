@@ -88,6 +88,8 @@ uv run kos-engine --core /path/to/my-kos-data/human_kos_core.sqlite serve --port
 uv run kos-engine --core /path/to/my-kos-data/human_kos_core.sqlite serve --host 0.0.0.0 --port 8787
 ```
 
+> **同一个实例的两个角色。** 本节启动的 `serve` 和 §3.1 的 `mcp` 共用同一份 L1 绑定；同一台机器只允许一个 `serve` 和一个 `mcp`，且两个角色必须从同一个 checkout 启动（绑定记录位于该 checkout 的 `.kos_local/runtime`）。先启动的角色决定核心库（按 CLI > 环境变量 > `.kos_local/engine_settings.json` > 默认值），后启动的角色会自动加入。后启动的角色若显式传入不同的 `--core`／`--ext-dir` 等，会直接报冲突退出，而不是悄悄打开另一个库。来自另一个 checkout 的角色会被拒绝。要换核心库，先停止两个角色再用新路径启动，或在 `/map` 中重绑（运行中的 MCP 会自动跟随）。
+
 看到 `Uvicorn running on http://...:8787` 就成了。验证：
 
 - 浏览器打开 <http://127.0.0.1:8787/health>，应返回一段 `{"status":"ok", ...}` 的 JSON；
@@ -129,6 +131,8 @@ uv run kos-engine mcp --transport streamable-http --port 8788 ^
 - `--port 8788`：MCP 服务的端口。**不要用 8000**，那是 Open Terminal 的默认端口，会打架。
 - `--allow-host host.docker.internal:8788`：告诉服务「来自 Docker 的这个主机名是合法的」。
 - `--api-origin http://127.0.0.1:8787`：地图在 iframe 里要取数据时用的地址——这里要填**浏览器**能访问到的地址。
+
+> 这里不传 `--core` 是故意的：未显式指定时，MCP 角色会加入同一工作区已有的 KOS 实例并沿用其核心库。如果你先启动的是 MCP（§2.2 尚未启动），它会用普通优先级确定绑定，随后启动的 `serve` 会自动加入；两边都显式指定了不同路径时会被拒绝。请从同一个 checkout 启动两者，来自另一个 checkout 的 `serve` 或 `mcp` 会被拒绝。不要为了「换个库试试」而再起一个 `serve`——同一实例的两个角色必须指向同一份 `human_kos_core.sqlite`。
 
 ### 3.2 在 Open WebUI 里加连接
 
@@ -353,6 +357,8 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 | 你看到的 | 多半是因为 | 怎么办 |
 | :--- | :--- | :--- |
 | 验证连接失败，日志里是 `421 Misdirected Request` | MCP 服务不认 `host.docker.internal` 这个主机名 | 启动时加 `--allow-host host.docker.internal:8788` |
+| 启动时报「已有 kos-engine serve 进程在运行」（或 `mcp`） | 同一台机器已有一个同角色进程；同一实例只允许一个 `serve` 和一个 `mcp` | 先停止现有的 `serve`／`mcp` 再启动；不要用不同 `--host`／`--port` 强行再起一个实例 |
+| 启动时报「当前实例已绑定 core_path=…，本命令显式指定了…」 | 后启动的角色显式传了与当前实例不同的 `--core`／`--ext-dir` | 改用与现有实例相同的参数；或先停止两个角色，再用新路径启动 |
 | 启动 MCP 时报 `[Errno 10048] ... 8000` | 8000 被 Open Terminal 占了 | 加 `--port 8788` |
 | 聊天里报 `All connection attempts failed` | Open WebUI 连不到 `kos_api_url` | Docker 部署把 Valve 改成 `http://host.docker.internal:8787`；同机部署确认 8787 在跑 |
 | 输入 `/attach` 没反应 | 函数没启用，或模型里没挂「筛选」 | 见 4.2 |
