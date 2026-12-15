@@ -38,7 +38,13 @@ class SessionRecord(BaseModel):
     source_client: str
     external_session_id: str
     content_sha256: str
+    # Content-only fingerprint (independent of the title), added in schema 1.2.0.
+    # Legacy rows created before the split keep NULL until their next full upsert.
+    content_text_sha256: Optional[str] = None
     title: str
+    # When the title was last written/changed (attach upsert or title-only sync).
+    # NULL only for legacy rows that have not seen a title write since the migration.
+    title_synced_at: Optional[str] = None
     excerpt: str
     turn_count: int
     created_at: str

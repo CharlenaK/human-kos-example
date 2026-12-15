@@ -1,9 +1,9 @@
 """
 title: Human KOS Auto-Attach Action
 author: Human KOS Phase 3 Reference Adapter
-version: 0.4.0
+version: 0.6.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Clicking it on a newly regenerated sibling or an edited user-message branch resets the session mount first; every DB III session records its regeneration_index and assistant_message_id.
+description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Every auto-attach run replaces the session's complete previous anchor set (auto and manual); clicking on a newly regenerated sibling or an edited user-message branch resets the session mount first. Tags are projected from the full DB III mapping set; every DB III session records its regeneration_index and assistant_message_id.
 """
 
 from __future__ import annotations
@@ -71,6 +71,16 @@ _KOS_TAG_PREFIXES: Tuple[str, ...] = tuple(prefix for prefix, _ in _FACET_TAG_ME
 _ATTACHED_TITLE_BADGE = "✦ "
 
 
+def _canonical_title(title: Any) -> str:
+    """Strip the optional Open WebUI attached badge; DB III stores the clean title."""
+    value = str(title or "").strip()
+    while value.startswith(_ATTACHED_TITLE_BADGE):
+        value = value[len(_ATTACHED_TITLE_BADGE):].lstrip()
+    if value == _ATTACHED_TITLE_BADGE.strip():
+        value = ""
+    return value
+
+
 def _content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -108,10 +118,10 @@ def _build_session_and_query(
 ) -> Tuple[Dict[str, Any], str]:
     cleaned = _clean_conversation_messages(messages)
     chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
-    title = str(body.get("metadata", {}).get("title") or "").strip()
+    title = _canonical_title(body.get("metadata", {}).get("title") or "")
     if not title or _KOS_CMD_PREFIX_RE.match(title):
         title = next(
-            (m["content"][:60] for m in cleaned if m["role"] == "user" and m["content"]),
+            (_canonical_title(m["content"])[:60] for m in cleaned if m["role"] == "user" and m["content"]),
             "未命名挂载会话",
         )
     transcript = "\n".join(f"[{m['role']}] {m['content']}" for m in cleaned)
@@ -145,8 +155,10 @@ async def _host_chat_title(chat_id: str) -> Optional[str]:
         title = await Chats.get_chat_title_by_id(chat_id)
     except Exception:
         return None
-    if isinstance(title, str) and title.strip():
-        return title.strip()
+    if isinstance(title, str):
+        canonical = _canonical_title(title)
+        if canonical:
+            return canonical
     return None
 
 
@@ -1020,9 +1032,13 @@ class Action:
                     return {"status": "failed", "error": err, "trace_events": traces}
 
             applied = result.get("applied_bindings") or []
+            # Tags are a projection of the session's whole DB III anchor set. With the
+            # auto-attach replace-all contract this equals |applied|, but reading it from
+            # the persisted session also keeps mixed manual/auto mounts consistent.
+            projection_bindings = (result.get("session") or {}).get("mappings") or applied
             projection = await _project_kos_to_open_webui(
                 session_payload["external_session_id"],
-                applied,
+                projection_bindings,
                 __user__,
                 __event_emitter__,
                 sync_tags=self.valves.sync_owui_tags,

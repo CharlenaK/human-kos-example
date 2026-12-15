@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS bridge_sessions (
     source_client       TEXT NOT NULL,
     external_session_id TEXT NOT NULL,
     content_sha256      TEXT NOT NULL,
+    content_text_sha256 TEXT,
     title               TEXT NOT NULL,
+    title_synced_at     TEXT,
     excerpt             TEXT NOT NULL DEFAULT '',
     turn_count          INTEGER NOT NULL DEFAULT 1,
     created_at          TEXT NOT NULL,
@@ -113,6 +115,12 @@ CREATE TABLE IF NOT EXISTS bridge_import_receipts (
 # earlier versions used `local:`.
 UNLISTED_SESSION_ID_PREFIXES: Tuple[str, ...] = ("temporary:", "local:")
 
+# Open WebUI renders this prefix on attached chat titles as a pure UI marker. It must
+# never become part of DB III's canonical title (the adapter strips it too; the engine
+# enforces the invariant for every writer).
+TITLE_BADGE_PREFIX = "✦ "
+DEFAULT_SESSION_TITLE = "未命名会话"
+
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -136,6 +144,22 @@ def compute_content_sha256(title: str, content_text: str) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def compute_content_text_sha256(content_text: str) -> str:
+    """Content-only fingerprint, so a title rename does not change session identity."""
+    return hashlib.sha256((content_text or "").strip().encode("utf-8")).hexdigest()
+
+
+def normalize_session_title(source_client: str, title: str) -> str:
+    """Return the canonical DB III title: strip Open WebUI's optional ``✦ `` badge."""
+    raw = (title or "").strip()
+    if source_client == "open_webui":
+        while raw.startswith(TITLE_BADGE_PREFIX):
+            raw = raw[len(TITLE_BADGE_PREFIX):].lstrip()
+        if raw == TITLE_BADGE_PREFIX.strip():
+            raw = ""
+    return raw
+
+
 def compute_effective_activation(
     base_activation: float,
     last_touched_at: str,
@@ -152,7 +176,7 @@ def compute_effective_activation(
 class PersonalBridgeDB:
     """Writable personal mapping ledger (DB III: `personal_bridge.sqlite`)."""
 
-    SCHEMA_VERSION = "1.1.0"
+    SCHEMA_VERSION = "1.2.0"
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).resolve()
@@ -182,6 +206,31 @@ class PersonalBridgeDB:
             self._con.execute(
                 "CREATE INDEX IF NOT EXISTS idx_bridge_sessions_dangling ON bridge_sessions(dangling_at)"
             )
+            # Schema 1.1.0 -> 1.2.0: title-only sync needs a title timestamp and a
+            # content-only fingerprint (the legacy content_sha256 includes the title).
+            if "content_text_sha256" not in columns:
+                self._con.execute("ALTER TABLE bridge_sessions ADD COLUMN content_text_sha256 TEXT")
+            if "title_synced_at" not in columns:
+                self._con.execute("ALTER TABLE bridge_sessions ADD COLUMN title_synced_at TEXT")
+            self._con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bridge_sessions_content_text_sha "
+                "ON bridge_sessions(content_text_sha256)"
+            )
+            # One-time cleanup for Open WebUI rows polluted before the badge was stripped
+            # on the way in. The adapter also strips it; this catches historical rows on
+            # the next engine start without changing content fingerprints or updated_at.
+            legacy_badge_ts = _utcnow_iso()
+            for title_row in self._con.execute(
+                "SELECT session_uid, title FROM bridge_sessions "
+                "WHERE source_client = 'open_webui' AND title LIKE '✦ %'"
+            ).fetchall():
+                cleaned_title = normalize_session_title("open_webui", str(title_row["title"]))
+                if not cleaned_title or cleaned_title == title_row["title"]:
+                    continue
+                self._con.execute(
+                    "UPDATE bridge_sessions SET title = ?, title_synced_at = ? WHERE session_uid = ?",
+                    (cleaned_title, legacy_badge_ts, str(title_row["session_uid"])),
+                )
             # Every DB III session carries the regeneration ordinal key; older rows get the
             # explicit null ("not applicable") default without touching updated_at.
             for row in self._con.execute(
@@ -234,8 +283,10 @@ class PersonalBridgeDB:
         Returns `(record, reconnected_by_fingerprint, action)` where action is 'inserted' | 'updated' | 'unchanged'.
         """
         now = _utcnow_iso()
-        content_sha = compute_content_sha256(session.title, session.content_text)
-        excerpt = (session.excerpt or session.content_text or session.title).strip()[:280]
+        title = normalize_session_title(session.source_client, session.title) or DEFAULT_SESSION_TITLE
+        content_text_sha = compute_content_text_sha256(session.content_text)
+        content_sha = compute_content_sha256(title, session.content_text)
+        excerpt = (session.excerpt or session.content_text or title).strip()[:280]
         created_at = session.created_at or now
         updated_at = session.updated_at or now
         session_meta = dict(session.metadata or {})
@@ -270,24 +321,43 @@ class PersonalBridgeDB:
                     existing_meta.get(ASSISTANT_MESSAGE_ID_KEY)
                     != session_meta.get(ASSISTANT_MESSAGE_ID_KEY)
                 )
+                existing_content_text_sha = (
+                    existing["content_text_sha256"]
+                    if "content_text_sha256" in existing.keys()
+                    else None
+                )
                 if (
                     existing["content_sha256"] == content_sha
-                    and existing["title"] == session.title
+                    and existing_content_text_sha == content_text_sha
+                    and existing["title"] == title
                     and int(existing["turn_count"]) == int(session.turn_count)
                     and not generation_changed
                     and not anchor_changed
                 ):
                     return self.get_session(str(existing["session_uid"])), False, "unchanged"
+                title_changed = existing["title"] != title
+                title_synced_at = (
+                    now
+                    if title_changed
+                    else (
+                        existing["title_synced_at"]
+                        if "title_synced_at" in existing.keys()
+                        else None
+                    )
+                )
                 self._con.execute(
                     """
                     UPDATE bridge_sessions
-                    SET content_sha256 = ?, title = ?, excerpt = ?, turn_count = ?,
+                    SET content_sha256 = ?, content_text_sha256 = ?, title = ?, title_synced_at = ?,
+                        excerpt = ?, turn_count = ?,
                         updated_at = ?, metadata_json = ?
                     WHERE session_uid = ?
                     """,
                     (
                         content_sha,
-                        session.title,
+                        content_text_sha,
+                        title,
+                        title_synced_at,
                         excerpt,
                         int(session.turn_count),
                         updated_at,
@@ -298,11 +368,24 @@ class PersonalBridgeDB:
                 self._con.commit()
                 return self.get_session(str(existing["session_uid"])), False, "updated"
 
-            # R4 cross-client migration reconnection by content_sha256 fingerprint
-            fp_match = self._con.execute(
-                "SELECT * FROM bridge_sessions WHERE content_sha256 = ? LIMIT 1",
-                (content_sha,),
-            ).fetchone()
+            # R4 cross-client migration reconnection. Since schema 1.2.0 the identity
+            # fingerprint is content-only, so a rename on one client still reconnects.
+            # Legacy rows have NULL there for now; fall back to the old title+content hash.
+            fp_match = None
+            empty_content_sha = compute_content_text_sha256("")
+            if content_text_sha != empty_content_sha:
+                fp_match = self._con.execute(
+                    "SELECT * FROM bridge_sessions WHERE content_text_sha256 = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (content_text_sha,),
+                ).fetchone()
+            if fp_match is None:
+                fp_match = self._con.execute(
+                    "SELECT * FROM bridge_sessions "
+                    "WHERE content_text_sha256 IS NULL AND content_sha256 = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (content_sha,),
+                ).fetchone()
             reconnected = False
             if fp_match is not None:
                 reconnected = True
@@ -335,15 +418,18 @@ class PersonalBridgeDB:
                 """
                 INSERT INTO bridge_sessions (
                     session_uid, source_client, external_session_id, content_sha256,
-                    title, excerpt, turn_count, created_at, updated_at, imported_at, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    content_text_sha256, title, title_synced_at, excerpt, turn_count,
+                    created_at, updated_at, imported_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_uid,
                     session.source_client,
                     session.external_session_id,
                     content_sha,
-                    session.title,
+                    content_text_sha,
+                    title,
+                    now,
                     excerpt,
                     int(session.turn_count),
                     created_at,
@@ -375,12 +461,18 @@ class PersonalBridgeDB:
             ).fetchall()
             mappings = [FacetBinding(**dict(m)) for m in mrows]
             dangling_raw = row["dangling_at"] if "dangling_at" in row.keys() else None
+            content_text_raw = (
+                row["content_text_sha256"] if "content_text_sha256" in row.keys() else None
+            )
+            title_synced_raw = row["title_synced_at"] if "title_synced_at" in row.keys() else None
             return SessionRecord(
                 session_uid=str(row["session_uid"]),
                 source_client=str(row["source_client"]),
                 external_session_id=str(row["external_session_id"]),
                 content_sha256=str(row["content_sha256"]),
+                content_text_sha256=str(content_text_raw) if content_text_raw else None,
                 title=str(row["title"]),
+                title_synced_at=str(title_synced_raw) if title_synced_raw else None,
                 excerpt=str(row["excerpt"]),
                 turn_count=int(row["turn_count"]),
                 created_at=str(row["created_at"]),
@@ -410,6 +502,158 @@ class PersonalBridgeDB:
                     (limit,),
                 ).fetchall()
             return [s for r in rows if (s := self.get_session(str(r["session_uid"]))) is not None]
+
+
+    def list_session_title_index(self, source_client: str) -> List[Dict[str, Any]]:
+        """Return every id this client can use to address a DB III session, in one scan.
+
+        The periodic reconciler needs `(external_id, title)` only, without loading
+        mappings (which would turn the list into an N+1 query). R4-reconnected sessions
+        keep their creator identity, so their client aliases are included as well.
+        """
+        with self._lock:
+            rows = self._con.execute(
+                """
+                SELECT session_uid, source_client, external_session_id, title,
+                       title_synced_at, metadata_json
+                FROM bridge_sessions
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        entries: List[Dict[str, Any]] = []
+        seen: set = set()
+        for row in rows:
+            session_uid = str(row["session_uid"])
+            if str(row["source_client"]) == source_client:
+                key = (session_uid, str(row["external_session_id"]))
+                if key not in seen:
+                    seen.add(key)
+                    entries.append(
+                        {
+                            "session_uid": session_uid,
+                            "source_client": source_client,
+                            "external_session_id": str(row["external_session_id"]),
+                            "title": str(row["title"]),
+                            "title_synced_at": (
+                                str(row["title_synced_at"]) if row["title_synced_at"] else None
+                            ),
+                            "is_alias": False,
+                        }
+                    )
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            for alias in meta.get("client_aliases") or []:
+                if not isinstance(alias, dict):
+                    continue
+                if alias.get("source_client") != source_client:
+                    continue
+                alias_external_id = str(alias.get("external_session_id") or "")
+                if not alias_external_id:
+                    continue
+                key = (session_uid, alias_external_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append(
+                    {
+                        "session_uid": session_uid,
+                        "source_client": source_client,
+                        "external_session_id": alias_external_id,
+                        "title": str(row["title"]),
+                        "title_synced_at": (
+                            str(row["title_synced_at"]) if row["title_synced_at"] else None
+                        ),
+                        "is_alias": True,
+                    }
+                )
+        return entries
+
+    @staticmethod
+    def _metadata_matches_client(metadata_json: str, source_client: str) -> bool:
+        try:
+            meta = json.loads(metadata_json or "{}")
+        except (TypeError, ValueError):
+            return False
+        return any(
+            isinstance(alias, dict) and alias.get("source_client") == source_client
+            for alias in meta.get("client_aliases") or []
+        )
+
+    def sync_session_titles(self, source_client: str, items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """Apply title-only updates by `session_uid` or client id; never creates rows.
+
+        Only `title` and `title_synced_at` change. `updated_at` stays untouched so a
+        rename does not reorder the map ledger, and the fingerprints are recomputed only
+        when a full session upsert arrives (title-only callers have no content text).
+        """
+        now = _utcnow_iso()
+        updated_uids: List[str] = []
+        unchanged_uids: List[str] = []
+        skipped_empty: List[str] = []
+        missing_refs: List[str] = []
+        with self._lock:
+            for raw_item in items:
+                if not isinstance(raw_item, dict):
+                    continue
+                session_uid = str(raw_item.get("session_uid") or "").strip()
+                external_id = str(raw_item.get("external_session_id") or "").strip()
+                ref = session_uid or external_id
+                row = None
+                if session_uid:
+                    candidate = self._con.execute(
+                        """
+                        SELECT session_uid, source_client, external_session_id, title, metadata_json
+                        FROM bridge_sessions WHERE session_uid = ?
+                        """,
+                        (session_uid,),
+                    ).fetchone()
+                    if candidate is not None and (
+                        str(candidate["source_client"]) == source_client
+                        or self._metadata_matches_client(str(candidate["metadata_json"] or ""), source_client)
+                    ):
+                        row = candidate
+                    else:
+                        session_uid = ""
+                if row is None and external_id:
+                    resolved_uid = self._find_session_uid(source_client, external_id)
+                    if resolved_uid:
+                        row = self._con.execute(
+                            """
+                            SELECT session_uid, source_client, external_session_id, title, metadata_json
+                            FROM bridge_sessions WHERE session_uid = ?
+                            """,
+                            (resolved_uid,),
+                        ).fetchone()
+                if row is None:
+                    missing_refs.append(ref)
+                    continue
+                resolved_uid = str(row["session_uid"])
+                normalized = normalize_session_title(source_client, str(raw_item.get("title") or ""))
+                if not normalized:
+                    skipped_empty.append(resolved_uid)
+                    continue
+                if str(row["title"]) == normalized:
+                    unchanged_uids.append(resolved_uid)
+                    continue
+                self._con.execute(
+                    "UPDATE bridge_sessions SET title = ?, title_synced_at = ? WHERE session_uid = ?",
+                    (normalized, now, resolved_uid),
+                )
+                updated_uids.append(resolved_uid)
+            self._con.commit()
+        return {
+            "source_client": source_client,
+            "requested": len(items),
+            "updated": len(updated_uids),
+            "unchanged": len(unchanged_uids),
+            "missing": len(missing_refs),
+            "skipped_empty": len(skipped_empty),
+            "updated_session_uids": updated_uids,
+            "missing_refs": missing_refs,
+            "title_synced_at": now if updated_uids else None,
+        }
 
     # ---- Session lifecycle: delete, dangling review, reconcile ----
 
@@ -780,70 +1024,96 @@ class PersonalBridgeDB:
             self._con.commit()
             return max(int(cursor.rowcount or 0), 0)
 
-    def add_mappings(self, session_uid: str, bindings: List[FacetBinding], *, half_life_days: float = 14.0) -> List[FacetBinding]:
+    def add_mappings(
+        self,
+        session_uid: str,
+        bindings: List[FacetBinding],
+        *,
+        half_life_days: float = 14.0,
+        replace_existing: bool = False,
+    ) -> List[FacetBinding]:
+        """Persist bindings; replace_existing makes this the session's complete new anchor set.
+
+        Auto-attach is a full re-mount: every previous mapping of the session (including
+        manually confirmed ones) is replaced by the verified bindings of this run. Manual
+        /attach confirm calls keep the additive default.
+        """
         now = _utcnow_iso()
         applied: List[FacetBinding] = []
         with self._lock:
-            for b in bindings:
-                self._con.execute(
-                    """
-                    INSERT INTO bridge_mappings (
-                        session_uid, facet_type, node_id, pack_id,
-                        canonical_label, breadcrumb_path, confidence, binding_source, attached_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(session_uid, facet_type, node_id) DO UPDATE SET
-                        confidence = excluded.confidence,
-                        canonical_label = excluded.canonical_label,
-                        breadcrumb_path = excluded.breadcrumb_path,
-                        attached_at = excluded.attached_at
-                    """,
-                    (
-                        session_uid,
-                        b.facet_type,
-                        b.node_id,
-                        b.pack_id,
-                        b.canonical_label,
-                        b.breadcrumb_path,
-                        float(b.confidence),
-                        b.binding_source,
-                        now,
-                    ),
-                )
-                # Update node activation ledger with decay-aware accumulation
-                act = self._con.execute(
-                    "SELECT touch_count, base_activation, last_touched_at, half_life_days FROM bridge_node_activation WHERE node_id = ?",
-                    (b.node_id,),
-                ).fetchone()
-                if act is None:
+            try:
+                if replace_existing:
+                    self._con.execute(
+                        "DELETE FROM bridge_mappings WHERE session_uid = ?",
+                        (session_uid,),
+                    )
+                for b in bindings:
                     self._con.execute(
                         """
-                        INSERT INTO bridge_node_activation (
-                            node_id, facet_type, pack_id, canonical_label,
-                            touch_count, base_activation, last_touched_at, half_life_days
-                        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                        INSERT INTO bridge_mappings (
+                            session_uid, facet_type, node_id, pack_id,
+                            canonical_label, breadcrumb_path, confidence, binding_source, attached_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(session_uid, facet_type, node_id) DO UPDATE SET
+                            confidence = excluded.confidence,
+                            canonical_label = excluded.canonical_label,
+                            breadcrumb_path = excluded.breadcrumb_path,
+                            attached_at = excluded.attached_at
                         """,
-                        (b.node_id, b.facet_type, b.pack_id, b.canonical_label, float(b.confidence), now, half_life_days),
+                        (
+                            session_uid,
+                            b.facet_type,
+                            b.node_id,
+                            b.pack_id,
+                            b.canonical_label,
+                            b.breadcrumb_path,
+                            float(b.confidence),
+                            b.binding_source,
+                            now,
+                        ),
                     )
-                else:
-                    decayed = compute_effective_activation(
-                        float(act["base_activation"]),
-                        str(act["last_touched_at"]),
-                        float(act["half_life_days"]),
-                    )
-                    new_base = round(decayed + float(b.confidence), 6)
-                    self._con.execute(
-                        """
-                        UPDATE bridge_node_activation
-                        SET touch_count = touch_count + 1,
-                            base_activation = ?,
-                            last_touched_at = ?,
-                            canonical_label = ?
-                        WHERE node_id = ?
-                        """,
-                        (new_base, now, b.canonical_label, b.node_id),
-                    )
-                applied.append(b.model_copy(update={"attached_at": now}))
-            self._con.commit()
+                    # Update node activation ledger with decay-aware accumulation
+                    act = self._con.execute(
+                        "SELECT touch_count, base_activation, last_touched_at, half_life_days FROM bridge_node_activation WHERE node_id = ?",
+                        (b.node_id,),
+                    ).fetchone()
+                    if act is None:
+                        self._con.execute(
+                            """
+                            INSERT INTO bridge_node_activation (
+                                node_id, facet_type, pack_id, canonical_label,
+                                touch_count, base_activation, last_touched_at, half_life_days
+                            ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                            """,
+                            (b.node_id, b.facet_type, b.pack_id, b.canonical_label, float(b.confidence), now, half_life_days),
+                        )
+                    else:
+                        decayed = compute_effective_activation(
+                            float(act["base_activation"]),
+                            str(act["last_touched_at"]),
+                            float(act["half_life_days"]),
+                        )
+                        new_base = round(decayed + float(b.confidence), 6)
+                        self._con.execute(
+                            """
+                            UPDATE bridge_node_activation
+                            SET touch_count = touch_count + 1,
+                                base_activation = ?,
+                                last_touched_at = ?,
+                                canonical_label = ?
+                            WHERE node_id = ?
+                            """,
+                            (new_base, now, b.canonical_label, b.node_id),
+                        )
+                    applied.append(b.model_copy(update={"attached_at": now}))
+                self._con.commit()
+            except Exception:
+                self._con.rollback()
+                raise
+        if replace_existing:
+            # Nodes that only the discarded automatic selection referenced must not stay
+            # active. Shared nodes keep their accumulated activation, matching session delete.
+            self.reclaim_orphan_activations()
         return applied
 
     def list_activations(self, limit: int = 100, now: Optional[datetime] = None) -> List[NodeActivationRecord]:
