@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from kos_engine.bridge.models import (
+    ASSISTANT_MESSAGE_ID_KEY,
     REGENERATION_INDEX_KEY,
     FacetBinding,
     NodeActivationRecord,
@@ -191,9 +192,17 @@ class PersonalBridgeDB:
                     meta = json.loads(raw)
                 except (TypeError, ValueError):
                     continue
-                if not isinstance(meta, dict) or REGENERATION_INDEX_KEY in meta:
+                if not isinstance(meta, dict):
                     continue
-                meta[REGENERATION_INDEX_KEY] = None
+                changed = False
+                if REGENERATION_INDEX_KEY not in meta:
+                    meta[REGENERATION_INDEX_KEY] = None
+                    changed = True
+                if ASSISTANT_MESSAGE_ID_KEY not in meta:
+                    meta[ASSISTANT_MESSAGE_ID_KEY] = None
+                    changed = True
+                if not changed:
+                    continue
                 self._con.execute(
                     "UPDATE bridge_sessions SET metadata_json = ? WHERE session_uid = ?",
                     (json.dumps(meta, ensure_ascii=False), str(row["session_uid"])),
@@ -231,9 +240,11 @@ class PersonalBridgeDB:
         updated_at = session.updated_at or now
         session_meta = dict(session.metadata or {})
         generation_provided = REGENERATION_INDEX_KEY in session_meta
-        # Every DB III session carries the key; null is the "not applicable" default for
-        # clients that have no sibling/regeneration concept.
+        anchor_provided = ASSISTANT_MESSAGE_ID_KEY in session_meta
+        # Every DB III session carries the keys; null is the "not applicable" default for
+        # clients that have no sibling/regeneration concept or message identity.
         session_meta.setdefault(REGENERATION_INDEX_KEY, None)
+        session_meta.setdefault(ASSISTANT_MESSAGE_ID_KEY, None)
         meta_json = json.dumps(session_meta, ensure_ascii=False)
 
         with self._lock:
@@ -255,11 +266,16 @@ class PersonalBridgeDB:
                     existing_meta.get(REGENERATION_INDEX_KEY)
                     != session_meta.get(REGENERATION_INDEX_KEY)
                 )
+                anchor_changed = anchor_provided and (
+                    existing_meta.get(ASSISTANT_MESSAGE_ID_KEY)
+                    != session_meta.get(ASSISTANT_MESSAGE_ID_KEY)
+                )
                 if (
                     existing["content_sha256"] == content_sha
                     and existing["title"] == session.title
                     and int(existing["turn_count"]) == int(session.turn_count)
                     and not generation_changed
+                    and not anchor_changed
                 ):
                     return self.get_session(str(existing["session_uid"])), False, "unchanged"
                 self._con.execute(
@@ -294,6 +310,7 @@ class PersonalBridgeDB:
                 # Merge alias info into metadata rather than duplicating mappings
                 old_meta = json.loads(fp_match["metadata_json"] or "{}")
                 old_meta.setdefault(REGENERATION_INDEX_KEY, None)
+                old_meta.setdefault(ASSISTANT_MESSAGE_ID_KEY, None)
                 aliases = list(old_meta.get("client_aliases", []))
                 alias_entry = {
                     "source_client": session.source_client,

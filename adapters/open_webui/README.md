@@ -55,15 +55,20 @@
 
 > MCP 工具面（13 个只读工具，含新增的 `kos_get_taxonomy_atlas` / `kos_list_children` / `kos_search_subtree`）里**仍不暴露**任意会话写工具 `kos_attach_session`：自主挂载统一经由适配器注入权威 `(source_client, external_session_id)` 并经 L1 校验后写入 DB III，既实现零摩擦自动挂载，又彻底防止 `BUG-09` 的双写问题；所有挂载记录均可在 `/map` 工作台审计与撤销。
 
-## 重新生成（Regenerate）行为
+## 重新生成（Regenerate）与编辑后 Send 行为
 
-Open WebUI 的「重新生成」不会覆盖旧回复，而是为同一条 user message 追加新的 assistant 兄弟消息。KOS 的挂载是**会话级**的，因此普通重新生成不需要重新挂载；但每条 assistant 消息的 `StatusHistory` 是消息级字段，Open WebUI 不会把旧兄弟消息上的状态复制到新消息。
+Open WebUI 有两种会让模型重新生成回复的操作，但消息树形态不同：
 
-适配器对重新生成做了三件事：
+- **重新生成**：保留同一条 user message，为它追加新的 assistant 兄弟消息（`src/lib/components/chat/Chat.svelte:5918`）。
+- **编辑用户消息后点击 Send**：不覆盖旧消息，而是在被编辑消息的同一父节点下创建**新的 user message**，旧 user message 及后续分支保留（`Messages.svelte:364-396`、`UserMessage.svelte:125-131`、`UserMessage.svelte:367-375`）。新回复的 assistant 兄弟序号仍是 1，所以仅看回复序号无法识别这次分支变化。
 
-1. **继承会话级挂载摘要（`BUG-20`）**：普通回复被重新生成时，Filter `inlet` 若发现当前 assistant 是同一 user message 的非首个 sibling（`regeneration_index > 1`）且该会话在 DB III 中仍有挂载，会向新消息追加一条「Human KOS 会话已挂载（…，重新生成继承）」状态，而不是重新执行挂载。DB III 会话记录、KOS 标签和可选标题徽章保持不动。
-2. **KOS 命令回合幂等（`BUG-19`）**：普通重新生成复用同一 user message，Filter 会再次看到 `/attach*` 命令。适配器在 user message 的 `meta.kos_command_receipt`（以及进程内缓存）中保存首次执行的命令与确定性结果；同一 `(chat_id, user_message_id)` 再次进入 `inlet` 时直接沿用旧结果，不再执行 `/attach`、`/attach confirm`、`/attach detach`、`/attach gc` 的写操作。没有 receipt 的旧回合则回退读取旧兄弟消息的确定性文本。
-3. **新 sibling 上点击 Auto-Attach Action 会重置旧挂载（`FEAT-23`）**：若会话已有 DB III 记录，且被点击的 assistant 的 sibling 序号与记录中的 `metadata.regeneration_index` 不同（或旧记录没有该元数据），Action 会先删除旧 DB III 记录（连带回收独占激活）、撤下本会话的 KOS 标签与标题徽章、清除该会话所有消息上的 KOS 状态轨迹，然后按当前分支重新挂载一次。新记录的 `metadata.regeneration_index` 为被点击 assistant 的 1-based sibling 序号（1 = 首个回复，2 = 第一个重新生成 sibling，依此类推）；没有 sibling 概念的客户端默认写入 `null`（不适用）。
+KOS 的挂载是**会话级**的，因此两种操作都不需要重新挂载；但每条 assistant 消息的 `StatusHistory` 是消息级字段，Open WebUI 不会把旧消息上的状态复制到新消息。
+
+适配器做了以下处理：
+
+1. **继承会话级挂载摘要（`BUG-20` / `BUG-21`）**：重新生成时，Filter `inlet` 发现当前 assistant 是同一 user message 的非首个 sibling（`regeneration_index > 1`）且 DB III 仍有挂载，会追加一条「Human KOS 会话已挂载（…，重新生成继承）」状态。编辑用户消息后 Send 时，Filter 从宿主消息树识别出当前 user message 是同一父节点下的 user-message sibling，追加「（…，编辑后继承）」。两种情况都不会重新执行挂载；DB III 会话记录、KOS 标签和可选标题徽章保持不动。
+2. **KOS 命令回合幂等仅适用于重新生成（`BUG-19`）**：普通重新生成复用同一 user message，Filter 会再次看到 `/attach*` 命令，因此适配器在 user message 的 `meta.kos_command_receipt`（以及进程内缓存）中保存首次执行的命令与确定性结果，并在同一 `(chat_id, user_message_id)` 再次进入 `inlet` 时沿用旧结果。编辑后 Send 会创建新的 user message：命令文本被编辑时按新命令执行，这是有意的分支行为，不视为重放。
+3. **新分支上点击 Auto-Attach Action 会重置旧挂载（`FEAT-23` / `BUG-21`）**：若会话已有 DB III 记录，且被点击 assistant 的回复序号或所在分支与记录不一致，Action 会先删除旧 DB III 记录（连带回收独占激活）、撤下本会话的 KOS 标签与标题徽章、清除该会话所有消息上的 KOS 状态轨迹，然后按当前分支重新挂载一次。DB III 每条会话在 `metadata.regeneration_index` 记录 1-based assistant-sibling 序号，在 `metadata.assistant_message_id` 记录产生本次挂载的 assistant 消息 id；Action 沿宿主消息树检查该 anchor 是否仍在当前分支的祖先链上，因此编辑用户消息产生的 user-message 分支同样会触发重置。旧记录没有 `assistant_message_id` 时，以「当前 user message 是否有非内部 sibling」作为补判依据。
 
 > 当前仍按「挂在整条会话上」处理：无论在哪个 turn 点击 Action，DB III 记录都归属于该会话。把挂载粒度从会话改为 turn／sibling 的讨论作为破坏性变更登记在维护台账（`FEAT-24`），尚未实现。
 

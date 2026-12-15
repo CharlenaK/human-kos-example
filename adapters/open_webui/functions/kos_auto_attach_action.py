@@ -1,9 +1,9 @@
 """
 title: Human KOS Auto-Attach Action
 author: Human KOS Phase 3 Reference Adapter
-version: 0.3.0
+version: 0.4.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Clicking it on a newly regenerated sibling resets the session mount first, and every DB III session records its regeneration_index.
+description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Clicking it on a newly regenerated sibling or an edited user-message branch resets the session mount first; every DB III session records its regeneration_index and assistant_message_id.
 """
 
 from __future__ import annotations
@@ -17,6 +17,12 @@ from pydantic import BaseModel, Field
 
 _KOS_CMD_PREFIX_RE = re.compile(r"^/attach(?:-manual)?(?:\s|$)", re.IGNORECASE)
 _UNLISTED_CHAT_ID_PREFIXES = ("temporary:", "local:")
+
+# DB III session metadata: the assistant message that produced the current mount.
+# Open WebUI has no request-level "edit and send" flag, so the adapter resolves the
+# host chat tree and compares this anchor with the clicked reply's ancestry. A regenerated
+# sibling or an edited user-message branch no longer contains the anchor -> reset the mount.
+_ASSISTANT_MESSAGE_ID_KEY = "assistant_message_id"
 
 # Every status this Action emits carries this flag, so the next run on the same message
 # can clear the previous trail instead of stacking a second copy of it below the first.
@@ -239,12 +245,19 @@ def _as_generation(value: Any) -> Optional[int]:
     return None
 
 
-def _should_reset_session(existing: Optional[Dict[str, Any]], generation: Optional[int]) -> bool:
-    """A newly generated sibling replaces the previous mount instead of accumulating on it.
+def _should_reset_session(
+    existing: Optional[Dict[str, Any]],
+    generation: Optional[int],
+    branch_context: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """A new reply branch replaces the previous mount instead of accumulating on it.
 
     `existing.metadata.regeneration_index` identifies which reply produced the current
-    record. A sibling with a different ordinal (or a legacy record with no ordinal) is
-    treated as a branch change; a legacy hit on the original reply is left alone.
+    record on the same user message. `existing.metadata.assistant_message_id` identifies
+    the exact reply; if that reply is no longer an ancestor of the clicked assistant, the
+    user message was edited and re-sent (or another sibling branch was chosen) and the
+    old mount belongs to an abandoned branch. Records written before the anchor existed
+    fall back to: a user message with a sibling is a branch even when its ordinal is 1.
     """
     if not isinstance(existing, dict):
         return False
@@ -252,7 +265,23 @@ def _should_reset_session(existing: Optional[Dict[str, Any]], generation: Option
     if current is None:
         return False
     metadata = existing.get("metadata")
-    stored = _as_generation(metadata.get("regeneration_index")) if isinstance(metadata, dict) else None
+    meta = metadata if isinstance(metadata, dict) else {}
+    stored_anchor = meta.get(_ASSISTANT_MESSAGE_ID_KEY)
+    if isinstance(branch_context, dict):
+        chain = branch_context.get("chain")
+        if (
+            isinstance(stored_anchor, str)
+            and stored_anchor
+            and isinstance(chain, set)
+            and stored_anchor not in chain
+        ):
+            return True
+        if (
+            not (isinstance(stored_anchor, str) and stored_anchor)
+            and branch_context.get("user_has_siblings")
+        ):
+            return True
+    stored = _as_generation(meta.get("regeneration_index"))
     if stored == current:
         return False
     if current > 1:
@@ -282,6 +311,61 @@ async def _reply_generation(chat_id: str, message_id: str) -> Optional[int]:
         return children.index(message_id) + 1
     except Exception:
         return None
+
+
+async def _host_branch_context(chat_id: str, message_id: str) -> Optional[Dict[str, Any]]:
+    """Resolve the clicked reply's ancestry in the Open WebUI chat tree.
+
+    Open WebUI's two ways of producing another LLM reply are structurally different:
+
+    * Regenerate keeps the same user message and appends an assistant sibling.
+    * Edit + Send creates a **new user message** under the edited message's parent and
+      keeps the old user message and its whole branch as siblings.
+
+    The host exposes neither operation as a request flag, so the Action inspects the
+    tree once. `chain` is the set of message ids from the clicked assistant up to its
+    root; a stored mount anchor outside that set belongs to another branch. The second
+    flag covers records written before the anchor was stored: a user message with a
+    sibling is the edit-send shape even when its reply ordinal is still 1.
+    """
+    if not chat_id or not message_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return None
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+
+        messages = await Chats.get_messages_map_by_chat_id(chat_id)
+    except Exception:
+        return None
+    if not isinstance(messages, dict) or not messages:
+        return None
+    current = messages.get(message_id)
+    if not isinstance(current, dict) or current.get("role") != "assistant":
+        return None
+    chain: set[str] = set()
+    cursor: Any = message_id
+    while isinstance(cursor, str) and cursor and cursor not in chain:
+        chain.add(cursor)
+        node = messages.get(cursor)
+        parent = node.get("parentId") if isinstance(node, dict) else None
+        cursor = parent if isinstance(parent, str) and parent else ""
+    user_id = current.get("parentId") if isinstance(current.get("parentId"), str) else ""
+    user_has_siblings = False
+    if user_id:
+        user_node = messages.get(user_id)
+        if isinstance(user_node, dict):
+            user_parent = user_node.get("parentId")
+            user_has_siblings = any(
+                other_id != user_id
+                and isinstance(node, dict)
+                and node.get("role") == "user"
+                and node.get("parentId") == user_parent
+                and not (
+                    isinstance(node.get("meta"), dict)
+                    and node.get("meta", {}).get("internal") is True
+                )
+                for other_id, node in messages.items()
+            )
+    return {"chain": chain, "user_has_siblings": user_has_siblings}
 
 
 async def _erase_kos_projection(
@@ -777,13 +861,15 @@ class Action:
         chat_id = str(body.get("chat_id") or "").strip()
         message_id = str(body.get("id") or "").strip()
         generation = await _reply_generation(chat_id, message_id)
+        branch_context = await _host_branch_context(chat_id, message_id)
         sync_message_ids: List[str] = []
 
-        # Clicking a new regenerated sibling starts a fresh mount: remove the old DB III
-        # record, tags, title badge and KOS status trails, then attach this branch once.
+        # Clicking a new regenerated sibling (or an edited user-message branch) starts a
+        # fresh mount: remove the old DB III record, tags, title badge and KOS status
+        # trails, then attach this branch once.
         if generation is not None and chat_id:
             existing = await self._get_session_by_external(chat_id)
-            if _should_reset_session(existing, generation):
+            if _should_reset_session(existing, generation, branch_context):
                 try:
                     await self._request_json(
                         "DELETE",
@@ -836,6 +922,7 @@ class Action:
                 str(body.get("chat_id") or "").strip(),
                 str(body.get("id") or "").strip(),
             ),
+            _ASSISTANT_MESSAGE_ID_KEY: str(body.get("id") or "").strip() or None,
         }
         if not query_text:
             await self._emit_notification(__event_emitter__, "当前会话没有可供挂载的对话内容。", level="warning")

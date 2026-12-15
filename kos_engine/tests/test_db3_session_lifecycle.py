@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 
 from kos_engine.bridge.db import PersonalBridgeDB
-from kos_engine.bridge.models import REGENERATION_INDEX_KEY, FacetBinding, SessionInput
+from kos_engine.bridge.models import (
+    ASSISTANT_MESSAGE_ID_KEY,
+    REGENERATION_INDEX_KEY,
+    FacetBinding,
+    SessionInput,
+)
 
 _OLD_BRIDGE_SESSIONS_DDL = """
 CREATE TABLE bridge_sessions (
@@ -72,6 +77,34 @@ def test_regeneration_index_defaults_to_not_applicable_and_persists_changes(tmp_
     with PersonalBridgeDB(tmp_path / "bridge.sqlite") as reopened:
         legacy = reopened.get_session_by_external("open_webui", "chat-gen")
         assert legacy is not None
+        assert legacy.metadata[REGENERATION_INDEX_KEY] is None
+
+
+def test_assistant_message_id_defaults_null_and_persists_branch_changes(tmp_path: Path) -> None:
+    """DB III records the mounted reply so edit + Send branch changes can be detected."""
+    with PersonalBridgeDB(tmp_path / "bridge.sqlite") as db:
+        first, _, action = db.upsert_session(_session("chat-edit"))
+        assert action == "inserted"
+        assert first.metadata[ASSISTANT_MESSAGE_ID_KEY] is None
+
+        # Same title/content/turn_count and the same reply ordinal, but a new branch:
+        # the anchor alone must still flip the row to "updated".
+        changed = _session("chat-edit")
+        changed.metadata = {REGENERATION_INDEX_KEY: 1, ASSISTANT_MESSAGE_ID_KEY: "a2"}
+        updated, _, action = db.upsert_session(changed)
+        assert action == "updated"
+        assert updated.session_uid == first.session_uid
+        assert updated.metadata[ASSISTANT_MESSAGE_ID_KEY] == "a2"
+
+        # Legacy rows without either metadata key are backfilled on the next schema init.
+        db._con.execute(
+            "UPDATE bridge_sessions SET metadata_json = '{}' WHERE external_session_id = 'chat-edit'"
+        )
+        db._con.commit()
+    with PersonalBridgeDB(tmp_path / "bridge.sqlite") as reopened:
+        legacy = reopened.get_session_by_external("open_webui", "chat-edit")
+        assert legacy is not None
+        assert legacy.metadata[ASSISTANT_MESSAGE_ID_KEY] is None
         assert legacy.metadata[REGENERATION_INDEX_KEY] is None
 
 

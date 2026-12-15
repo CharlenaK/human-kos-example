@@ -226,15 +226,22 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 
 > 无论自主挂载还是手工确认，写入都由适配器注入权威 `(source_client, external_session_id)` 并经 L1 存在性与分面校验，写库只发生一次；所有挂载记录均可随时在 `/map` 工作台审计或撤销。
 
-### 4.3.1 重新生成（Regenerate）与会话挂载
+### 4.3.1 重新生成（Regenerate）、编辑后 Send 与会话挂载
 
-Open WebUI 的「重新生成」是为同一条 user message 新建一个 assistant 兄弟消息：旧回复保留、`currentId` 指向新回复、同一 user message 的 `childrenIds` 递增。会话级状态（DB III 记录、KOS 标签、可选标题徽章）不会因为重新生成而消失，但 **`StatusHistory` 是消息级字段**，旧消息上的挂载摘要不会自动复制到新消息。
+Open WebUI 有两种会触发模型重新生成回复的操作，但消息树形态不同：
+
+- **重新生成**：为同一条 user message 新建 assistant 兄弟消息，旧回复保留、`currentId` 指向新回复、同一 user message 的 `childrenIds` 递增。
+- **编辑用户消息后点击 Send**：在同一父节点下新建 **user message**（旧 user message 与后续分支保留），新回复的 assistant 兄弟序号仍是 1；这是与重新生成不同的 user-message 分支，不是覆写旧消息。
+
+会话级状态（DB III 记录、KOS 标签、可选标题徽章）不会因为这两种操作而消失，但 **`StatusHistory` 是消息级字段**，旧消息上的挂载摘要不会自动复制到新消息。Open WebUI 也没有请求级的 edit 标志，适配器只能从宿主消息树判断当前 user message 是否为 user-message sibling。
 
 适配器的处理：
 
 - **普通回复重新生成**：新兄弟消息会显示一条「Human KOS 会话已挂载（…，重新生成继承）」状态；不会重新执行挂载。
+- **编辑用户消息后 Send**：Filter 识别出 user-message 分支后，在新回复上显示「Human KOS 会话已挂载（…，编辑后继承）」；不会重新执行挂载。定时器／子代理写入的内部消息会被排除，不会把普通回合误判为编辑分支（`BUG-21`）。
 - **`/attach*` 命令回合重新生成**：Filter 会复用该 user message 首次执行时保存的确定性结果（`meta.kos_command_receipt`），不会再次执行 `/attach`、`/attach confirm`、`/attach detach` 或 `/attach gc` 的写操作（`BUG-19`）。
-- **对新生成的 sibling 点击 Auto-Attach Action**：若会话已有挂载，适配器会先删除旧 DB III 记录、移除 KOS 标签与标题徽章、清除该会话所有消息上的 KOS 状态，然后按当前分支重新挂载一次（`FEAT-23`）。DB III 每条会话在 `metadata.regeneration_index` 记录本次挂载对应的 sibling 序号：1 = 首个回复，2 = 第一个重新生成 sibling，依此类推；没有 sibling 概念的客户端默认 `null`（不适用）。
+- **编辑 `/attach*` 命令后 Send**：新 user message 没有旧 receipt，命令按编辑后的文本作为新命令执行；只有重新生成同一 user message 才会复用 receipt。
+- **在重新生成或编辑后 Send 产生的新回复上点击 Auto-Attach Action**：若会话已有挂载，适配器会先删除旧 DB III 记录、移除 KOS 标签与标题徽章、清除该会话所有消息上的 KOS 状态，然后按当前分支重新挂载一次（`FEAT-23` / `BUG-21`）。DB III 每条会话在 `metadata.regeneration_index` 记录本次挂载对应的 assistant-sibling 序号：1 = 首个回复，2 = 第一个重新生成 sibling，依此类推；在 `metadata.assistant_message_id` 记录产生本次挂载的 assistant 消息 id。Action 通过后者判断旧挂载是否仍在当前分支的祖先链上；旧记录没有该字段时，以当前 user message 是否存在非内部 sibling 补判。没有 sibling 概念的客户端两个字段默认 `null`（不适用）。
 
 > 目前挂载仍属于整条会话，而不是某个 turn／sibling；改为 turn 级挂载是后续讨论中的破坏性变更，尚未实现。
 

@@ -1,9 +1,9 @@
 """
 title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
-version: 0.4.0
+version: 0.5.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings, and automatic KOS command history stripping from normal LLM turns.
+description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings and edited user-message branches, DB III assistant_message_id metadata, and automatic KOS command history stripping from normal LLM turns.
 """
 
 from __future__ import annotations
@@ -73,6 +73,11 @@ _KOS_LEGACY_STATUS_RE = re.compile(
     r"^(?:已挂载 \d+ 个五维锚点至 DB III|发现 \d+ 条待清理会话|"
     r"已清理 \d+ 条待清理会话|已删除 \d+ 条会话)"
 )
+
+# DB III session metadata: the assistant message that produced the current mount.
+# Open WebUI has no request-level "edit and send" flag; the host chat tree is the only
+# place that distinguishes a new user-message branch (edit + Send) from a later turn.
+_ASSISTANT_MESSAGE_ID_KEY = "assistant_message_id"
 
 # Receipts make a KOS command idempotent per (chat_id, user_message_id). Open WebUI
 # regenerate creates a new assistant sibling but reuses the same user message, so the
@@ -168,6 +173,91 @@ def _reply_generation(body: Dict[str, Any]) -> Optional[int]:
         return children.index(assistant_id) + 1
     except ValueError:
         return None
+
+
+def _assistant_message_id(body: Dict[str, Any]) -> Optional[str]:
+    metadata = _body_metadata(body)
+    assistant_id = metadata.get("message_id") or body.get("id")
+    return assistant_id if isinstance(assistant_id, str) and assistant_id else None
+
+
+async def _user_message_has_siblings(
+    chat_id: str,
+    user_message_id: str,
+    user_message: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True when this user message was sent as a new branch (Open WebUI edit + Send).
+
+    Open WebUI keeps the old user message and creates a new one under the edited
+    message's parent, so the two are user-message siblings. A normal new turn creates
+    the only user child of the latest assistant. There is no request-level edit flag;
+    the host tree is the only place that distinguishes the two. The check reads one
+    parent row for normal turns and the whole map only for a root-level user message.
+    """
+    if not chat_id or not user_message_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
+        return False
+    try:
+        from open_webui.models.chats import Chats  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    parent_id: Any = None
+    parent_known = isinstance(user_message, dict) and "parentId" in user_message
+    if parent_known:
+        parent_id = user_message.get("parentId")
+    else:
+        try:
+            current = await Chats.get_message_by_id_and_message_id(chat_id, user_message_id)
+        except Exception:
+            return False
+        if not isinstance(current, dict) or current.get("role") != "user":
+            return False
+        parent_id = current.get("parentId")
+    if isinstance(parent_id, str) and parent_id:
+        try:
+            parent = await Chats.get_message_by_id_and_message_id(chat_id, parent_id)
+        except Exception:
+            return False
+        if not isinstance(parent, dict):
+            return False
+        children = parent.get("childrenIds")
+        if not isinstance(children, list):
+            return False
+        for child_id in children:
+            if not isinstance(child_id, str) or not child_id or child_id == user_message_id:
+                continue
+            try:
+                sibling = await Chats.get_message_by_id_and_message_id(chat_id, child_id)
+            except Exception:
+                continue
+            # Timers/subagents write internal user messages into the same tree; they are
+            # not edited branches and must not make an ordinary turn look like one.
+            meta = sibling.get("meta") if isinstance(sibling, dict) else None
+            if (
+                isinstance(sibling, dict)
+                and sibling.get("role") == "user"
+                and not (isinstance(meta, dict) and meta.get("internal") is True)
+            ):
+                return True
+        return False
+    # Root-level user message: Open WebUI has no virtual root node, so find the other
+    # root user messages from the message map.
+    try:
+        messages = await Chats.get_messages_map_by_chat_id(chat_id)
+    except Exception:
+        return False
+    if not isinstance(messages, dict):
+        return False
+    return any(
+        other_id != user_message_id
+        and isinstance(node, dict)
+        and node.get("role") == "user"
+        and node.get("parentId") is None
+        and not (
+            isinstance(node.get("meta"), dict)
+            and node.get("meta", {}).get("internal") is True
+        )
+        for other_id, node in messages.items()
+    )
 
 
 def _is_side_effecting_command(user_text: str) -> bool:
@@ -952,6 +1042,7 @@ class Filter:
         self,
         chat_id: str,
         emitter: Optional[Callable[[Dict[str, Any]], Awaitable[None]]],
+        reason: str = "重新生成继承",
     ) -> None:
         session = await self._get_session_by_external(chat_id)
         if not isinstance(session, dict):
@@ -968,7 +1059,7 @@ class Filter:
         if len(mappings) > 5:
             labels += f" 等 {len(mappings)} 项"
         description = (
-            f"Human KOS 会话已挂载（{len(facets)} 维 · {len(mappings)} 锚点，重新生成继承）"
+            f"Human KOS 会话已挂载（{len(facets)} 维 · {len(mappings)} 锚点，{reason}）"
             + (f"：{labels}" if labels else "")
         )
         await self._emit_status(emitter, description, done=True)
@@ -1054,7 +1145,10 @@ class Filter:
             "title": title,
             "content_text": transcript or query_text,
             "turn_count": len(cleaned) or 1,
-            "metadata": {"regeneration_index": _reply_generation(body)},
+            "metadata": {
+                "regeneration_index": _reply_generation(body),
+                _ASSISTANT_MESSAGE_ID_KEY: _assistant_message_id(body),
+            },
         }
         return session_payload, query_text
 
@@ -1830,11 +1924,24 @@ class Filter:
                 body["messages"] = stripped
                 messages = stripped
 
-        # A regenerated sibling is a new assistant message for the same mounted session.
-        # Open WebUI does not copy per-message statusHistory, so show the session-level mount
-        # summary here instead of making the user think the mount was lost (BUG-20).
+        # Open WebUI does not copy per-message statusHistory, so a new assistant message
+        # on a mounted session would otherwise look unmounted (BUG-20). Regenerate adds an
+        # assistant sibling to the same user message; edit + Send adds a new user-message
+        # sibling, where the reply ordinal is still 1. Show the session-level mount summary
+        # for both without re-running the mount.
+        mount_reason = ""
         if generation is not None and generation > 1:
-            await self._emit_inherited_mount_status(chat_id, __event_emitter__)
+            mount_reason = "重新生成继承"
+        elif user_message_id:
+            user_message = metadata.get("user_message")
+            if await _user_message_has_siblings(
+                chat_id,
+                user_message_id,
+                user_message if isinstance(user_message, dict) else None,
+            ):
+                mount_reason = "编辑后继承"
+        if mount_reason:
+            await self._emit_inherited_mount_status(chat_id, __event_emitter__, mount_reason)
 
         if self.valves.auto_premount:
             proposal = await self._post_json(

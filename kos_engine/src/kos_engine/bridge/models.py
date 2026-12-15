@@ -14,6 +14,12 @@ from kos_engine.core.models import FacetCandidate, FacetType, LicenseBoundaryRep
 # "not applicable". It lives inside the JSON metadata so DB III schema stays additive.
 REGENERATION_INDEX_KEY = "regeneration_index"
 
+# DB III session metadata key that records the assistant message which produced the
+# mount. Open WebUI edits a sent user message by creating a new user-message sibling
+# branch, so the reply ordinal alone cannot tell branch changes apart. Clients that
+# have no message identity leave it null.
+ASSISTANT_MESSAGE_ID_KEY = "assistant_message_id"
+
 
 class SessionInput(BaseModel):
     source_client: str = Field(..., description="Client identifier, e.g. 'open_webui', 'cherry_studio', 'cli'")
