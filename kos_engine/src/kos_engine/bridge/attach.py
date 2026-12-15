@@ -49,8 +49,14 @@ def confirm_attach(
     ws: KosWorkspace,
     bridge_db: PersonalBridgeDB,
     req: AttachConfirmRequest,
+    *,
+    replace_existing: bool = False,
 ) -> AttachConfirmResponse:
-    """Validate selected nodes against L1 DB II (including facet match) and persist to DB III."""
+    """Validate selected nodes against L1 DB II (including facet match) and persist to DB III.
+
+    Auto-attach commits with replace_existing=True: the verified selection replaces the
+    session's complete previous anchor set. Manual /attach confirm remains additive.
+    """
     verified_bindings: List[FacetBinding] = []
     touched_packs = {"core"}
 
@@ -79,7 +85,11 @@ def confirm_attach(
         )
 
     session_rec, reconnected, _ = bridge_db.upsert_session(req.session)
-    applied = bridge_db.add_mappings(session_rec.session_uid, verified_bindings)
+    applied = bridge_db.add_mappings(
+        session_rec.session_uid,
+        verified_bindings,
+        replace_existing=replace_existing,
+    )
     updated_session = bridge_db.get_session(session_rec.session_uid)
     boundary = ws.inspect_license_boundary(
         node_ids=[b.node_id for b in applied],

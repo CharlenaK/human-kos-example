@@ -459,6 +459,7 @@ def _commit_validated(
         ws,
         bridge_db,
         AttachConfirmRequest(session=enriched_session, bindings=valid_bindings),
+        replace_existing=True,
     )
     trace_events.append(
         f"已自动挂载 {len(confirm_res.applied_bindings)} 个五维锚点至 DB III（{summary_labels}）"

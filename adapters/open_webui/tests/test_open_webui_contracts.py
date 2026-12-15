@@ -1069,6 +1069,16 @@ async def test_owui_attach_uses_host_chat_title_not_truncated_prompt(
     await action_mod._apply_host_chat_title(command_payload, "chat-command")
     assert command_payload["title"] == "回退标题"
 
+    # The optional attached badge is host-only display state; it never enters DB III.
+    host.titles["chat-badge"] = "✦ 带徽章标题"
+    badge_payload = {"title": "回退标题"}
+    await action_mod._apply_host_chat_title(badge_payload, "chat-badge")
+    assert badge_payload["title"] == "带徽章标题"
+    filter_badge_payload = {"title": "回退标题"}
+    await filter_mod._apply_host_chat_title(filter_badge_payload, "chat-badge")
+    assert filter_badge_payload["title"] == "带徽章标题"
+
+
 class _FakeOwuiChatsWithStatus(_FakeOwuiHost):
     """Host stand-in that also stores one chat_message row per (chat, message) pair."""
 
@@ -2220,4 +2230,363 @@ async def test_action_edit_send_branch_resets_and_reattaches(
     finally:
         bridge.close()
         ws.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_title_sync_event_and_periodic_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """UPDATED title event + periodic Tool reconciliation against the live ASGI app."""
+    import sys
+    import types
+
+    from kos_engine.bridge.models import SessionInput
+
+    ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
+    bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
+    app = create_app(ws, bridge)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+            event_mod = _load_module(
+                ADAPTER_DIR / "functions" / "kos_chat_title_sync.py", "kos_chat_title_sync_event"
+            )
+            tool_mod = _load_module(
+                ADAPTER_DIR / "tools" / "kos_chat_title_sync_tool.py", "kos_chat_title_sync_tool"
+            )
+
+            seeded = bridge.upsert_session(
+                SessionInput(
+                    source_client="open_webui",
+                    external_session_id="chat-title-event",
+                    title="旧标题",
+                    content_text="事件同步正文",
+                    turn_count=2,
+                )
+            )[0]
+            # Simulate the pre-fix polluted row on disk.
+            bridge._con.execute(
+                "UPDATE bridge_sessions SET title = ?, title_synced_at = ? WHERE session_uid = ?",
+                ("✦ 旧标题", "2026-01-01T00:00:00Z", seeded.session_uid),
+            )
+            bridge._con.commit()
+
+            host = _FakeOwuiHost(initial_titles={"chat-title-event": "✦ 新标题"})
+            owui_pkg = types.ModuleType("open_webui")
+            models_pkg = types.ModuleType("open_webui.models")
+            chats_mod = types.ModuleType("open_webui.models.chats")
+            chats_mod.Chats = host
+            monkeypatch.setitem(sys.modules, "open_webui", owui_pkg)
+            monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
+            monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
+
+            # The event payload carries an old title, but the handler re-reads the host.
+            await event_mod.Event(http_client=client).event(
+                event={
+                    "event": "chat.updated",
+                    "subject": {"type": "chat", "id": "chat-title-event"},
+                    "data": {"title": "旧标题"},
+                },
+                __event_name__="chat.updated",
+            )
+            synced = bridge.get_session_by_external("open_webui", "chat-title-event")
+            assert synced is not None
+            assert synced.title == "新标题"
+            assert synced.title_synced_at != "2026-01-01T00:00:00Z"
+
+            # A renamed, mounted session is picked up by the periodic reconciler; an
+            # unmounted chat title appearing in Open WebUI never creates a DB III row.
+            second = bridge.upsert_session(
+                SessionInput(
+                    source_client="open_webui",
+                    external_session_id="chat-title-2",
+                    title="旧标题2",
+                    content_text="周期性正文2",
+                    turn_count=2,
+                )
+            )[0]
+            bridge.upsert_session(
+                SessionInput(
+                    source_client="open_webui",
+                    external_session_id="chat-title-3",
+                    title="保留",
+                    content_text="周期性正文3",
+                    turn_count=2,
+                )
+            )
+            host.titles.update(
+                {
+                    "chat-title-event": "✦ 新标题",
+                    "chat-title-2": "✦ 名称2",
+                    "unmounted-chat": "✦ 不应建账",
+                }
+            )
+            requested: list = []
+
+            async def fake_reader(ids):
+                requested.append(list(ids))
+                return {cid: host.titles.get(cid) for cid in ids}
+
+            tool = tool_mod.Tools(http_client=client, host_title_reader=fake_reader)
+            tool.valves.batch_size = 2
+            summary = json.loads(await tool.sync_chat_titles())
+            assert summary["status"] == "ok"
+            assert summary["scanned_sessions"] == 3
+            assert summary["queried_ids"] == 3
+            assert summary["queries"] == 2  # 3 ids in batches of 2
+            assert summary["changes"] == 1
+            assert summary["updated"] == 1
+            assert sorted(requested[0]) == ["chat-title-2", "chat-title-3", "chat-title-event"]
+            assert bridge.get_session(second.session_uid).title == "名称2"
+            assert bridge.get_session_by_external("open_webui", "chat-title-3").title == "保留"
+            assert bridge.get_session_by_external("open_webui", "unmounted-chat") is None
+
+            # dry-run reports the diff without writing; a later real run applies it.
+            host.titles["chat-title-2"] = "✦ 再改"
+            dry = json.loads(await tool.sync_chat_titles(dry_run=True))
+            assert dry["changes"] == 1
+            assert dry["updated"] == 0
+            assert bridge.get_session(second.session_uid).title == "名称2"
+            applied = json.loads(await tool.sync_chat_titles())
+            assert applied["updated"] == 1
+            assert bridge.get_session(second.session_uid).title == "再改"
+
+            # The planner prefers a session's primary id over R4 aliases.
+            changes, matched = tool_mod.plan_title_changes(
+                [
+                    {
+                        "session_uid": "s1",
+                        "external_session_id": "alias-1",
+                        "title": "old",
+                        "is_alias": True,
+                    },
+                    {
+                        "session_uid": "s1",
+                        "external_session_id": "primary-1",
+                        "title": "old",
+                        "is_alias": False,
+                    },
+                ],
+                {"alias-1": "✦ Alias", "primary-1": "✦ Primary"},
+            )
+            assert matched == 1
+            assert changes == [
+                {"session_uid": "s1", "external_session_id": "primary-1", "title": "Primary"}
+            ]
+    finally:
+        bridge.close()
+        ws.close()
+
+
+def test_title_sync_automation_template_valid() -> None:
+    auto_path = ADAPTER_DIR / "automations" / "title_sync_rrule.json"
+    auto = json.loads(auto_path.read_text(encoding="utf-8"))
+    # v0.14.0 AutomationForm nests the trigger and action under data.
+    assert "rrule" not in auto
+    assert "action" not in auto
+    auto_rule = auto["data"]["triggers"][0]["rrule"]
+    rule = rrulestr(auto_rule, dtstart=datetime(2026, 12, 16, 0, 0))
+    upcoming = [rule.after(datetime(2026, 12, 16, 0, 0))]
+    assert upcoming[0] is not None
+    assert "sync_chat_titles" in auto["data"]["action"]["code"]
+    assert "sync_owui_projections" in auto["data"]["action"]["code"]
+    assert auto["data"]["action"]["type"] == "code"
+    # The Tool is approved through the server-owned action.tools field, not a tool_ids field.
+    assert "tool_ids" not in auto
+
+
+@pytest.mark.asyncio
+async def test_projection_reconciliation_plan_and_tool() -> None:
+    tool_mod = _load_module(
+        ADAPTER_DIR / "tools" / "kos_chat_title_sync_tool.py", "kos_chat_title_sync_projection_test"
+    )
+    sessions = [
+        {
+            "external_session_id": "chat-a",
+            "mappings": [
+                {"facet_type": "DOMAIN", "canonical_label": "Dragon slayer (Tale)"},
+                {"facet_type": "STANCE", "canonical_label": "学习探索"},
+            ],
+        },
+        {
+            "external_session_id": "chat-b",
+            "mappings": [{"facet_type": "ACTIVITY", "canonical_label": "history of literature"}],
+        },
+        {
+            "external_session_id": "chat-c",
+            "mappings": [{"facet_type": "DOMAIN", "canonical_label": "not owned"}],
+        },
+        {
+            "external_session_id": "chat-d",
+            "mappings": [{"facet_type": "STANCE", "canonical_label": "学习探索"}],
+        },
+    ]
+    tags_by_chat = {
+        "chat-a": ["manual", "域·Old", "姿·旧", "other"],
+        "chat-d": ["姿·学习探索", "manual-d"],
+        "chat-orphan": ["manual-orphan", "域·Gone", "法·Gone"],
+    }
+    owned = {"chat-a", "chat-b", "chat-d"}
+
+    changes, orphans = tool_mod.plan_projection_changes(sessions, tags_by_chat, owned)
+    by_chat = {item["chat_id"]: item for item in changes}
+    assert set(by_chat) == {"chat-a", "chat-b"}
+    assert by_chat["chat-a"]["merged_names"] == [
+        "manual",
+        "other",
+        "域·Dragon_slayer_(Tale)",
+        "姿·学习探索",
+    ]
+    assert by_chat["chat-a"]["tags_added"] == ["域·Dragon_slayer_(Tale)", "姿·学习探索"]
+    assert by_chat["chat-a"]["tags_removed"] == ["域·Old", "姿·旧"]
+    assert by_chat["chat-b"]["merged_names"] == ["活·history_of_literature"]
+    assert [item["chat_id"] for item in orphans] == ["chat-orphan"]
+    assert orphans[0]["merged_names"] == ["manual-orphan"]
+
+    class FakeProjectionHost:
+        def __init__(self) -> None:
+            self.applied = []
+            self.revoked = []
+
+        async def load_user_chat_tags(self, user_id):
+            assert user_id == "user-1"
+            return tags_by_chat
+
+        async def load_owned_chat_ids(self, user_id, chat_ids):
+            return owned
+
+        async def apply_session_tags(self, chat_id, merged_names, desired_specs, user_id):
+            self.applied.append((chat_id, list(merged_names), list(desired_specs)))
+
+        async def revoke_orphan_chat(self, chat_id, current_names, user_id):
+            self.revoked.append(chat_id)
+            return {"tags_removed": 2, "status_messages": 1, "title_unbadged": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/bridge/sessions":
+            return httpx.Response(200, json=sessions)
+        return httpx.Response(404)
+
+    host = FakeProjectionHost()
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+        tool = tool_mod.Tools(http_client=client, projection_host=host)
+        summary = json.loads(await tool.sync_owui_projections(__user__={"id": "user-1"}))
+        assert summary["status"] == "ok"
+        assert summary["scanned_sessions"] == 4
+        assert summary["owned_sessions"] == 3
+        assert summary["session_tag_changes"] == 2
+        assert summary["tags_added"] == 3
+        assert summary["tags_removed"] == 2
+        assert summary["orphan_chats"] == 1
+        assert summary["orphan_chats_cleaned"] == 1
+        assert summary["orphan_tags_removed"] == 2
+        assert summary["orphan_status_messages_cleaned"] == 1
+        assert summary["orphan_titles_unbadged"] == 1
+        assert [item[0] for item in host.applied] == ["chat-a", "chat-b"]
+        assert host.revoked == ["chat-orphan"]
+
+        # dry-run computes the same plan without applying anything.
+        dry_host = FakeProjectionHost()
+        dry_tool = tool_mod.Tools(http_client=client, projection_host=dry_host)
+        dry = json.loads(await dry_tool.sync_owui_projections(dry_run=True, __user__={"id": "user-1"}))
+        assert dry["dry_run"] is True
+        assert dry["session_tag_changes"] == 2
+        assert dry["orphan_chats"] == 1
+        assert dry_host.applied == [] and dry_host.revoked == []
+
+        missing_user = json.loads(await tool.sync_owui_projections())
+        assert missing_user["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_projection_host_revokes_orphan_tags_status_and_badge(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    tool_mod = _load_module(
+        ADAPTER_DIR / "tools" / "kos_chat_title_sync_tool.py", "kos_chat_title_sync_host_test"
+    )
+
+    class FakeTags:
+        def __init__(self) -> None:
+            self.set_calls = []
+            self.color_calls = []
+
+        async def set_resource_tags(self, resource_type, resource_id, names, user_id):
+            self.set_calls.append((resource_type, resource_id, list(names), user_id))
+
+        async def update_tag_color_by_name_and_user_id(self, name, user_id, color):
+            self.color_calls.append((name, user_id, color))
+
+    class FakeChatMessages:
+        def __init__(self) -> None:
+            self.messages = {
+                "m1": {
+                    "statusHistory": [
+                        {"description": "user-visible custom status", "done": True},
+                        {"description": "KOS 自主挂载：预热", "kos_auto_attach": True},
+                        {"description": "已挂载 1 个五维锚点至 DB III", "done": True},
+                    ]
+                },
+                "m2": {"statusHistory": [{"description": "not KOS", "done": True}]},
+            }
+
+        async def get_messages_map_by_chat_id(self, chat_id):
+            return self.messages
+
+    class FakeChats:
+        def __init__(self) -> None:
+            self.title = "✦ 示例挂载会话"
+            self.updated_status = {}
+
+        async def get_chat_title_by_id(self, chat_id):
+            return self.title
+
+        async def update_chat_title_by_id(self, chat_id, title):
+            self.title = title
+            return {"id": chat_id, "title": title}
+
+        async def upsert_message_to_chat_by_id_and_message_id(self, chat_id, message_id, patch):
+            self.updated_status[message_id] = patch
+
+    tags = FakeTags()
+    chat_messages = FakeChatMessages()
+    chats = FakeChats()
+    owui_pkg = types.ModuleType("open_webui")
+    models_pkg = types.ModuleType("open_webui.models")
+    tags_mod = types.ModuleType("open_webui.models.tags")
+    chat_messages_mod = types.ModuleType("open_webui.models.chat_messages")
+    chats_mod = types.ModuleType("open_webui.models.chats")
+    tags_mod.Tags = tags
+    chat_messages_mod.ChatMessages = chat_messages
+    chats_mod.Chats = chats
+    monkeypatch.setitem(sys.modules, "open_webui", owui_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
+    monkeypatch.setitem(sys.modules, "open_webui.models.tags", tags_mod)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chat_messages", chat_messages_mod)
+    monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
+
+    host = tool_mod._OpenWebUIProjectionHost()
+    await host.apply_session_tags(
+        "chat-a",
+        ["manual", "域·Dragon_slayer_(Tale)"],
+        [("域·Dragon_slayer_(Tale)", "blue")],
+        "user-1",
+    )
+    assert tags.set_calls == [("chat", "chat-a", ["manual", "域·Dragon_slayer_(Tale)"], "user-1")]
+    assert tags.color_calls == [("域·Dragon_slayer_(Tale)", "user-1", "blue")]
+
+    summary = await host.revoke_orphan_chat(
+        "chat-a",
+        ["manual", "域·Old", "法·Gone"],
+        "user-1",
+    )
+    assert summary == {"tags_removed": 2, "status_messages": 1, "title_unbadged": 1}
+    assert tags.set_calls[-1] == ("chat", "chat-a", ["manual"], "user-1")
+    kept = chats.updated_status["m1"]["statusHistory"]
+    assert [entry["description"] for entry in kept] == [
+        "user-visible custom status",
+        "已撤销该会话的 KOS 挂载",
+    ]
+    assert "m2" not in chats.updated_status
+    assert chats.title == "示例挂载会话"
 

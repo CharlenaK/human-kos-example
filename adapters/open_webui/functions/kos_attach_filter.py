@@ -1,9 +1,9 @@
 """
 title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
-version: 0.5.0
+version: 0.7.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings and edited user-message branches, DB III assistant_message_id metadata, and automatic KOS command history stripping from normal LLM turns.
+description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings and edited user-message branches, DB III assistant_message_id metadata, automatic KOS command history stripping from normal LLM turns, auto-attach anchor replacement, and tag projection from the full DB III mapping set.
 """
 
 from __future__ import annotations
@@ -42,6 +42,16 @@ _FACET_TAG_META: Dict[str, Tuple[str, str]] = {
 }
 _KOS_TAG_PREFIXES: Tuple[str, ...] = tuple(prefix for prefix, _ in _FACET_TAG_META.values())
 _ATTACHED_TITLE_BADGE = "✦ "
+
+
+def _canonical_title(title: Any) -> str:
+    """Strip the optional Open WebUI attached badge; DB III stores the clean title."""
+    value = str(title or "").strip()
+    while value.startswith(_ATTACHED_TITLE_BADGE):
+        value = value[len(_ATTACHED_TITLE_BADGE):].lstrip()
+    if value == _ATTACHED_TITLE_BADGE.strip():
+        value = ""
+    return value
 
 # Reverse side of the projection: a revoked mount must stop looking mounted. Status entries
 # carry the same flag the Auto-Attach Action writes, so either side can recognise them; the
@@ -397,6 +407,7 @@ async def _host_chat_title(chat_id: str) -> Optional[str]:
     store the first user message truncated to 60 chars as the session title — a truncated
     prompt, not the conversation's title. Temporary/incognito chats have no host row, and
     every failure falls back to the existing heuristic instead of breaking the mount.
+    The optional attached badge (`✦ `) is a host-only display marker and is stripped.
     """
     if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):
         return None
@@ -406,8 +417,10 @@ async def _host_chat_title(chat_id: str) -> Optional[str]:
         title = await Chats.get_chat_title_by_id(chat_id)
     except Exception:
         return None
-    if isinstance(title, str) and title.strip():
-        return title.strip()
+    if isinstance(title, str):
+        canonical = _canonical_title(title)
+        if canonical:
+            return canonical
     return None
 
 
@@ -1113,15 +1126,15 @@ class Filter:
     ) -> Tuple[Dict[str, Any], str]:
         cleaned = strip_kos_command_turns(messages)
         chat_id = str(body.get("chat_id") or body.get("metadata", {}).get("chat_id") or "owui-session")
-        title = str(body.get("metadata", {}).get("title") or "").strip()
+        title = _canonical_title(body.get("metadata", {}).get("title") or "")
         if not title or _KOS_CMD_PREFIX_RE.match(title):
             title = next(
                 (
-                    _content_to_text(m.get("content", ""))[:60]
+                    _canonical_title(_content_to_text(m.get("content", "")))[:60]
                     for m in cleaned
                     if m.get("role") == "user" and _content_to_text(m.get("content", ""))
                 ),
-                (focus_hint[:60] if focus_hint else "未命名挂载会话"),
+                (_canonical_title(focus_hint)[:60] if focus_hint else "未命名挂载会话"),
             )
         transcript = "\n".join(
             f"[{m.get('role', 'user')}] {_content_to_text(m.get('content', ''))}"
@@ -1257,9 +1270,12 @@ class Filter:
                     raise RuntimeError(f"在 {self.valves.max_auto_steps} 步内未能完成挂载")
 
             applied = result.get("applied_bindings") or []
+            # Open WebUI tags mirror the whole DB III anchor set, not only this run's
+            # selection (auto-attach replaces the set; manual confirm adds to it).
+            projection_bindings = (result.get("session") or {}).get("mappings") or applied
             projection = await _project_kos_to_open_webui(
                 chat_id,
-                applied,
+                projection_bindings,
                 user,
                 emitter,
                 sync_tags=self.valves.sync_owui_tags,
@@ -1822,9 +1838,10 @@ class Filter:
                 },
             )
             applied = result.get("applied_bindings", [])
+            projection_bindings = (result.get("session") or {}).get("mappings") or applied
             projection = await _project_kos_to_open_webui(
                 chat_id,
-                applied,
+                projection_bindings,
                 __user__,
                 __event_emitter__,
                 sync_tags=self.valves.sync_owui_tags,

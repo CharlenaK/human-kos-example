@@ -220,6 +220,51 @@ def test_auto_attach_prepare_and_multistep_tree_drill_commit(env) -> None:
     assert len(sessions[0].mappings) == 2
     assert sessions[0].metadata.get("auto_attach") is True
 
+    # A second auto-attach commit is a fresh mount, not an append.
+    r_step4 = client.post(
+        "/v1/bridge/attach/auto/step",
+        json={
+            "session": session_payload,
+            "step": 4,
+            "max_steps": 4,
+            "assistant_message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_remount",
+                        "type": "function",
+                        "function": {
+                            "name": "kos_commit_attach",
+                            "arguments": json.dumps(
+                                {
+                                    "bindings": [
+                                        {
+                                            "facet_type": "STANCE",
+                                            "node_id": stance_node,
+                                            "confidence": 0.86,
+                                            "reason": "重新挂载后只保留当前模型确认的认知姿态，验证旧锚点被替换",
+                                        }
+                                    ],
+                                    "rationale": "重新验证后仅保留当前分支的锚点",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            },
+        },
+    )
+    assert r_step4.status_code == 200
+    s4 = r_step4.json()
+    assert s4["status"] == "committed"
+    assert len(s4["result"]["applied_bindings"]) == 1
+    remounted = bridge.get_session_by_external("open_webui", "owui-chat-auto-1")
+    assert remounted is not None
+    assert {m.node_id for m in remounted.mappings} == {stance_node}
+    assert all(m.binding_source == "auto_attach" for m in remounted.mappings)
+
 
 def test_auto_attach_step_json_content_fallback(env) -> None:
     ws, _, client = env

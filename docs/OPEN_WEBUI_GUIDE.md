@@ -164,25 +164,27 @@ uv run kos-engine mcp --transport streamable-http --port 8788 ^
 
 ---
 
-## 4. 装四个插件（Filter + 两个 Action + Event）
+## 4. 装五个插件（Filter + 两个 Action + 两个 Event）
 
 ### 4.1 装在哪
 
 Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → 函数**。
 
-点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面四个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
+点右上角 **创建** 旁边的下拉箭头 → **从链接导入**，把下面五个文件的原始链接贴进去（也可以直接 **创建** 后把文件内容整段粘进代码框）：
 
 - `adapters/open_webui/functions/kos_auto_attach_action.py`（**主力零气泡自主挂载 Action**）
 - `adapters/open_webui/functions/kos_attach_filter.py`（`/attach` 自主挂载、`/attach-manual` 备用、`/attach detach` 撤销挂载、`/attach gc` 与上下文剥离 Filter）
 - `adapters/open_webui/functions/kos_explore_action.py`（沿边拓扑探索 Action）
 - `adapters/open_webui/functions/kos_chat_delete_sync.py`（删除同步 Event）
+- `adapters/open_webui/functions/kos_chat_title_sync.py`（会话标题同步 Event）
 
-保存后，列表里会出现四条：
+保存后，列表里会出现五条：
 
 - `Human KOS Auto-Attach Action`（标签 `ACTION`）
 - `Human KOS Five-Facet /attach Filter`（标签 `FILTER`）
 - `Human KOS Topological Explore Action`（标签 `ACTION`）
 - `Human KOS DB III Chat Delete Sync`（标签 `EVENT`）
+- `Human KOS Chat Title Sync`（标签 `EVENT`）
 
 ### 4.2 启用，并挂到模型上
 
@@ -195,7 +197,7 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 > 三步缺一不可：开关决定「函数能不能跑」，模型里的「工具 / 筛选 / 操作」决定「哪个模型用它」。
 > 这一版 Open WebUI 的函数页没有「全局」开关，挂到模型上是唯一的图形化做法。
 >
-> **例外（Event 型）**：`Chat Delete Sync` 是事件函数，由上游事件总线按「所有已启用的 Event 函数」直接分发，**不需要也不应该挂到模型上**；只要开关打开，对所有会话删除都生效。
+> **例外（Event 型）**：`Chat Delete Sync` 与 `Chat Title Sync` 是事件函数，由上游事件总线按「所有已启用的 Event 函数」直接分发，**不需要也不应该挂到模型上**；只要开关打开，对所有会话删除与标题更新都生效。
 
 ### 4.3 改 Valve（关键一步）
 
@@ -210,7 +212,7 @@ Open WebUI 的函数不在「工作空间」里，而在 **管理员面板 → �
 保存后，有两种挂载方式（均复用 Open WebUI 当前模型，**无需额外 API Key**，且均不污染后续对话上下文）：
 
 1. **推荐：一键零气泡自主挂载（Action）**  
-   正常对话后，直接点击助手回复下方的 **Human KOS Auto-Attach Action** 按钮。侧车自动完成「五维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索」并直接写入 DB III（`binding_source=auto_attach`）；界面只在消息上方显示一行紧凑的折叠状态条（点击可展开完整轨迹）并弹出 Toast，**不产生任何多余气泡，也不进入后续 LLM 上下文**。对同一条消息重复点击该按钮时，新一轮会先覆盖上一轮的状态轨迹（而不是在其后继续追加），因此反复挂载只会留下最近一次的过程（`BUG-17`）。
+   正常对话后，直接点击助手回复下方的 **Human KOS Auto-Attach Action** 按钮。侧车自动完成「五维混合初筛 + 分类目录骨架 + 树形下钻/子树递归检索」并直接写入 DB III（`binding_source=auto_attach`）；界面只在消息上方显示一行紧凑的折叠状态条（点击可展开完整轨迹）并弹出 Toast，**不产生任何多余气泡，也不进入后续 LLM 上下文**。对同一条消息重复点击该按钮时，新一轮会先覆盖上一轮的状态轨迹（而不是在其后继续追加），因此反复挂载只会留下最近一次的过程（`BUG-17`）。每次 auto-attach 提交还会用本次验证的锚点**替换该会话的全部旧锚点**（包括手工 `/attach confirm` 添加的；后者自身仍是追加语义），不会再累加历史自动批次（`BUG-24`）。
    - **原生彩色标签同步（`sync_owui_tags = True`）**：挂载成功后，Action 与 Filter（自主 `/attach` 与 `/attach confirm`）会自动把五维锚点单向投射为 Open WebUI 原生多对多标签（`域·` 蓝 / `活·` 绿 / `法·` 青 / `物·` 琥珀 / `姿·` 紫，保留你手工打的非 KOS 标签）。此后在 `Ctrl+K` 搜索框输入多组 `tag:` 即可做多维布尔交集检索，在分组 `Chats → Board` 视图也可按 `Tags` 分列重叠查看。如需在侧边栏一眼识别已挂载会话，可将可选 Valve `mark_attached_badge_in_title` 设为 `True`（幂等加前缀 `✦ `）。
 
 2. **命令式自主挂载（Filter）与手工备用**  
@@ -249,6 +251,22 @@ Open WebUI 有两种会触发模型重新生成回复的操作，但消息树形
 
 > 目前挂载仍属于整条会话，而不是某个 turn／sibling；改为 turn 级挂载是后续讨论中的破坏性变更，尚未实现。
 
+### 4.3.2 标题同步与周期对账（`BUG-23` / `FEAT-27`）
+
+Open WebUI 会话标题是唯一来源，DB III 只保存去掉开头 `✦ ` 徽章后的规范标题。首次挂载时 Action/Filter 会先剥离徽章再写入；之后：
+
+1. **实时同步**：`Human KOS Chat Title Sync`（Event）监听 `chat.updated`。手工重命名、点击重命名右侧的生成按钮等经 Open WebUI 更新路由的改动会立即写回 DB III；处理器重新读取当前标题，不会写入事件里的旧标题。
+2. **周期对账**：在工作空间 → 工具创建 `adapters/open_webui/tools/kos_chat_title_sync_tool.py`（启用后显示名 `Human KOS Open WebUI Sync`），记下 Tool id；新建 **自动化任务 → Code 型**，按 `adapters/open_webui/automations/title_sync_rrule.json` 的嵌套模板填写：触发器 RRULE 用 `data.triggers[0].rrule`，Code 用 `data.action.code`，并替换 `<KOS_TITLE_SYNC_TOOL_ID>`（Tool id）与 `<YOUR_MODEL_ID>`（任一可用模型，代码不会调用模型）。模板是 Open WebUI v0.14.0 的 `AutomationForm` 形态（`data.triggers` + `data.action`）；不要添加旧的顶层 `rrule`/`action` 或 `tool_ids`，保存时 Open WebUI 会自动把代码里 `call_tool` 的 Tool 写入服务端拥有的 `data.action.tools`。这段 Code 每 10 分钟依次调用 `sync_chat_titles`（轻量 `(id,title)` 索引 + 分批 `IN` 查询，只回写标题差异）与 `sync_owui_projections`（按 DB III 全量锚点同步 KOS 标签并清理孤儿投影，见 4.3.3）。事件漏收、服务端自动生成标题、第三方工具直接改 ORM／数据库都能在这一轮补齐。
+3. **首次挂载与函数改标题**：函数给宿主标题加 `✦ ` 徽章不会改变 DB III 的规范标题；若函数改了非徽章标题，走同一条规范化同步。
+4. **历史记录**：DB III schema `1.2.0` 首次启动时自动清理旧的 `✦ ` 前缀；标题变更同时更新 `title_synced_at`，不改变 `updated_at`、正文哈希或锚点。
+
+### 4.3.3 重复 auto-attach 的锚点替换与投影对账（`BUG-24` / `FEAT-28`）
+
+- **替换而非累积**：Action 或 `/attach` 每次自动挂载提交时，引擎以本次验证通过的锚点替换该会话的**全部**旧 DB III 锚点（包括手工 `/attach confirm` 增加的）；只有 `/attach confirm` 本身仍是增量追加。重挂后 DB III 锚点数、Open WebUI 标签数与本次状态条中的锚点数一致，不再叠加历史自动批次。
+- **标签投影**：每次挂载完成后，适配器按 DB III 的完整锚点集重投影 `域·/活·/法·/物·/姿·` 原生标签，保留非 KOS 标签。
+- **周期投影对账**：每 10 分钟的自动化还会调用 `sync_owui_projections`：对 DB III 中仍存在的会话，按完整 mappings 校正 KOS 标签（缺的补上、多的移除）；对仍带 KOS 标签、但没有 DB III 记录的会话，移除其 KOS 标签，把 KOS StatusHistory 折叠成一条「已撤销该会话的 KOS 挂载」，并去掉 `✦ ` 标题徽章。它不改 DB III 锚点，也不改非 KOS 标签。
+- **与 `/attach detach` 的区别**：`/attach detach` 会立即删除 DB III 记录并清理投影；`/map` 的「删除」只删 DB III，不会立即修改 Open WebUI。若误用 `/map` 删除，最迟约 10 分钟由周期对账补清，也可以在该会话输入 `/attach detach` 立即清投影（即使 DB III 已无记录）。
+
 ### 4.4 用 Action 按钮看地图
 
 任意一条模型回复的工具栏里，会多出一个 **Human KOS Topological Explore Action** 按钮。点它会：
@@ -286,7 +304,7 @@ DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂
 
    这条指令由 Filter 直接处理，不经过模型。**整轮的可见结论也只来自插件**：`inlet` 会剥掉当轮的工具，`outlet` 会用插件的输出覆盖模型的话术——实测中模型会拿着「操作之后」的计数宣布「什么都没删」，与插件输出冲突，所以不给它插话的机会。
 
-3. **控制台逐条删**：打开 <http://127.0.0.1:8787/map> → **映射工作台** → **已记录会话**，每条右侧有「删除」。第一次点击只是进入「确认删除」待命态并提示会影响几个锚点，再点一次才真正删除。
+3. **控制台逐条删（仅删 DB III）**：打开 <http://127.0.0.1:8787/map> → **映射工作台** → **已记录会话**，每条右侧有「删除」。第一次点击只是进入「确认删除」待命态并提示会影响几个锚点，再点一次才真正删除。**它不等同于 `/attach detach`**：只删 DB III，不会立即移除 Open WebUI 的 KOS 标签或 StatusHistory；需要立即清投影用 `/attach detach`，否则由周期对账最迟约 10 分钟补清。
 4. **在对话里撤销挂载**：输入
 
    ```text
@@ -301,7 +319,7 @@ DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂
 
 > 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。
 
-> **在 `/map` 控制台删除后，投影会自动补清**：控制台与 HTTP API 的删除发生在 Open WebUI 之外（拿不到它的登录令牌），所以标签与状态轨迹不会在同一秒消失；该会话**下一次普通对话**时，Filter 会发现「本地有 KOS 标签、账本里却没有这条会话」，随即按上面的规则撤回投影，也可以在此时运行 `/attach gc scan` 立即对账补清。自愈只在引擎明确返回「无该会话」时执行，引擎不可达则原样保留，避免误删。
+> **在 `/map` 控制台删除后的清理**：控制台与 HTTP API 的删除发生在 Open WebUI 之外（拿不到它的登录令牌），所以**只删 DB III，不会在同一秒清理 Open WebUI 投影**。有三条补清路径：① 在该会话输入 `/attach detach`，即使 DB III 已无记录也会只清理投影；② 该会话**下一次普通对话**时 Filter 自愈，或运行 `/attach gc scan`；③ 每 10 分钟的周期自动化调用 `sync_owui_projections`，发现「有 KOS 标签、账本里却没有这条会话」后移除标签、把 KOS 状态轨迹折叠成一条撤销说明，并去掉标题徽章。周期对账只在引擎明确返回「无该会话」且会话列表未饱和时执行，引擎不可达则原样保留，避免误删。
 
 ---
 
@@ -336,6 +354,8 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 5. 保存。
 
 > `Prompt` 型自动化弹窗里没有「选工具」这一项，工具是跟着模型走的——所以第 3.3 步不能跳。Open WebUI `v0.14.0+` 还新增了 `Code` 型可编程自动化（`data` 形态已重构为 `{triggers, action}`），允许用 Python 先调用已批准工具检查变化，仅在有新信号时再触发模型总结。
+>
+> 标题与投影的周期对账也用同一个自动化机制，模板是 `adapters/open_webui/automations/title_sync_rrule.json`，动作类型为 `code`：它只调用 `kos_chat_title_sync_tool.py` 的 `sync_chat_titles` 与 `sync_owui_projections`，不产生模型对话、不调用模型。该模板已按 v0.14.0 的 `AutomationForm` 嵌套（`data.triggers` + `data.action`），而不是旧的顶层 `rrule`/`action` 形态。
 
 ---
 
@@ -357,6 +377,9 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 | 你看到的 | 多半是因为 | 怎么办 |
 | :--- | :--- | :--- |
 | 验证连接失败，日志里是 `421 Misdirected Request` | MCP 服务不认 `host.docker.internal` 这个主机名 | 启动时加 `--allow-host host.docker.internal:8788` |
+| `/map`「已记录会话」的标题没有随 Open WebUI 重命名更新 | `Chat Title Sync` Event 未启用／事件漏收，或该路径不发 `chat.updated`（服务端自动标题、第三方直接改 ORM／数据库） | 启用 Event；在工作空间手动运行 `Human KOS Open WebUI Sync` Tool 的 `sync_chat_titles`，或检查定时自动化与 `kos_api_url` |
+| 在 `/map` 删了记录，但 Open WebUI 上的 KOS 标签和 StatusHistory 还在 | `/map` 删除只删 DB III，不等同于 `/attach detach`；当前会话下一次对话或周期对账还没跑到 | 立即清理用 `/attach detach`（即使 DB III 已无记录）；或等待 ≤10 分钟的周期投影对账，确认自动化 `Human KOS Open WebUI Sync` 启用且 Tool 的 `sync_owui_projections` 可调用 |
+| DB III 的锚点数多于 Open WebUI 的标签数 | `BUG-24`：旧版本重复 auto-attach 会累积批次，或只投影了最近一批 | 已修复：新 auto-attach 提交替换会话全部旧锚点，标签按全量映射投影；若仍有旧批次，重新跑一次 auto-attach 会按本次结果替换全部旧锚点 |
 | 启动时报「已有 kos-engine serve 进程在运行」（或 `mcp`） | 同一台机器已有一个同角色进程；同一实例只允许一个 `serve` 和一个 `mcp` | 先停止现有的 `serve`／`mcp` 再启动；不要用不同 `--host`／`--port` 强行再起一个实例 |
 | 启动时报「当前实例已绑定 core_path=…，本命令显式指定了…」 | 后启动的角色显式传了与当前实例不同的 `--core`／`--ext-dir` | 改用与现有实例相同的参数；或先停止两个角色，再用新路径启动 |
 | 启动 MCP 时报 `[Errno 10048] ... 8000` | 8000 被 Open Terminal 占了 | 加 `--port 8788` |

@@ -189,6 +189,17 @@ class BridgeReconcileRequest(BaseModel):
     reclaim_activation: bool = False
 
 
+class BridgeTitleSyncItem(BaseModel):
+    session_uid: Optional[str] = None
+    external_session_id: Optional[str] = None
+    title: str = ""
+
+
+class BridgeTitleSyncRequest(BaseModel):
+    source_client: str = Field(..., description="Client identifier, e.g. 'open_webui'")
+    items: List[BridgeTitleSyncItem] = Field(default_factory=list, max_length=5000)
+
+
 def _fallback_map_html() -> str:
     return (
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
@@ -627,6 +638,26 @@ def create_app(
         source_client: Optional[str] = Query(None),
     ) -> List[Dict[str, Any]]:
         return [s.model_dump() for s in bridge_db.list_sessions(limit=limit, source_client=source_client)]
+
+    @app.get("/v1/bridge/sessions/title-index")
+    def api_bridge_session_title_index(
+        source_client: str = Query(..., description="Client identifier, e.g. 'open_webui'")
+    ) -> Dict[str, Any]:
+        try:
+            entries = bridge_db.list_session_title_index(source_client)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"source_client": source_client, "total": len(entries), "items": entries}
+
+    @app.post("/v1/bridge/sessions/title-sync")
+    def api_bridge_session_title_sync(req: BridgeTitleSyncRequest) -> Dict[str, Any]:
+        try:
+            return bridge_db.sync_session_titles(
+                req.source_client,
+                [item.model_dump() for item in req.items],
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/v1/bridge/sessions/by-external")
     def api_bridge_session_by_external(

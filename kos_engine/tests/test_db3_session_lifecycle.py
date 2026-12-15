@@ -373,3 +373,41 @@ def test_expire_unlisted_sessions_marks_only_stale_incognito_rows(tmp_path: Path
         assert db.get_session(stale.session_uid) is None
         assert db.get_session(fresh.session_uid) is not None
 
+
+def test_replace_existing_mappings_discards_prior_anchor_set(tmp_path: Path) -> None:
+    """Auto-attach is a full remount: old anchors (manual included) must not linger."""
+    with PersonalBridgeDB(tmp_path / "bridge.sqlite") as db:
+        primary, _, _ = db.upsert_session(_session("chat-remount"))
+        other, _, _ = db.upsert_session(_session("chat-other"))
+        auto = lambda node_id: _binding(node_id).model_copy(update={"binding_source": "auto_attach"})
+
+        db.add_mappings(
+            primary.session_uid,
+            [auto("old-exclusive"), auto("shared"), _binding("manual-node")],
+        )
+        db.add_mappings(other.session_uid, [_binding("shared")])
+        assert {
+            "old-exclusive",
+            "shared",
+            "manual-node",
+        } <= {a.node_id for a in db.list_activations(limit=100)}
+
+        replaced = db.add_mappings(
+            primary.session_uid,
+            [auto("new-one"), auto("shared")],
+            replace_existing=True,
+        )
+        assert {b.node_id for b in replaced} == {"new-one", "shared"}
+        stored = db.get_session(primary.session_uid)
+        assert stored is not None
+        assert {(m.node_id, m.binding_source) for m in stored.mappings} == {
+            ("new-one", "auto_attach"),
+            ("shared", "auto_attach"),
+        }
+
+        # Nodes that no mapping references any more must not stay active; shared nodes do.
+        active = {a.node_id for a in db.list_activations(limit=100)}
+        assert "old-exclusive" not in active
+        assert "manual-node" not in active
+        assert {"shared", "new-one"} <= active
+

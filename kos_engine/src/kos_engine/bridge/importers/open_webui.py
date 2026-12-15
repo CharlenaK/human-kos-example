@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Union
 
-from kos_engine.bridge.db import PersonalBridgeDB, compute_content_sha256
+from kos_engine.bridge.db import PersonalBridgeDB, compute_content_sha256, normalize_session_title
 from kos_engine.bridge.models import ImportPreviewItem, ImportResult, SessionInput
 
 
@@ -60,7 +60,10 @@ def parse_open_webui_payload(payload: Union[List[Dict[str, Any]], Dict[str, Any]
     for idx, item in enumerate(raw_items):
         chat_obj = item.get("chat") if isinstance(item.get("chat"), dict) else item
         ext_id = str(item.get("id") or chat_obj.get("id") or f"owui_{idx}")
-        title = str(item.get("title") or chat_obj.get("title") or f"Open WebUI Chat {ext_id}").strip()
+        title = normalize_session_title(
+            "open_webui",
+            str(item.get("title") or chat_obj.get("title") or f"Open WebUI Chat {ext_id}"),
+        ) or f"Open WebUI Chat {ext_id}"
         text, turn_count = _extract_messages_text(chat_obj)
         sessions.append(
             SessionInput(
