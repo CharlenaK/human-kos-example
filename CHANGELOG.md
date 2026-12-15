@@ -33,6 +33,7 @@ Release procedures and verification gates are defined in [`docs/RELEASE_CHECKLIS
 - **`IMPR-02`**: Added repository [`CHANGELOG.md`](./CHANGELOG.md) and [`docs/RELEASE_CHECKLIST.md`](./docs/RELEASE_CHECKLIST.md) aligned with the semantic versioning and release gates.
 
 ### Changed
+- **Open WebUI folder tag groups**: Documented in [`docs/OPEN_WEBUI_GUIDE.md`](./docs/OPEN_WEBUI_GUIDE.md) §8 that Open WebUI's folder view refreshes tag groups from `chat:list` but ignores `chat:tags`, with steps to refresh or reopen the folder after KOS tag projection.
 - **Open WebUI `v0.14.0` compatibility pass**: Updated adapter metadata, docs, contract tests, and `adapters/open_webui/automations/serendipity_rrule.json` `schema_note` for Open WebUI `v0.14.0` (`{triggers, action}` automation schema, `code` automation option, and "Save Chat" temporary-chat boundary).
 - **`IMPR-12`**: Documented Open WebUI upgrade & rollback paths in [`docs/OPEN_WEBUI_GUIDE.md`](./docs/OPEN_WEBUI_GUIDE.md) §10 (volume backup restore vs. `alembic downgrade 9f6c2a8d1b43`, including the irreversible `3b7e1c9a5f20_hash_api_keys` caveat in `v0.14.0`).
 - **`IMPR-13`**: Aligned Open WebUI version references to `v0.13.5` and corrected `serendipity_rrule.json` `schema_note` (`6b93e94`, PR #6).

@@ -371,6 +371,7 @@ Open WebUI 的 **自动化任务** 支持按 RRULE 周期跑一条提示词。�
 | 删除或 `/attach gc` 报 404 / 405 | kos-engine 还是旧进程，没有新路由 | 用最新代码重启 `kos-engine serve` |
 | 删了会话，DB III 里还在 | Event 函数未启用，或当时 kos-engine 没在跑 | 启用 `Chat Delete Sync`；历史记录用 `/attach gc` 补 |
 | `/attach gc` 里出现很久以前临时会话的记录 | 临时会话不会进会话列表，超过 `unlisted_session_ttl_days`（默认 30 天）由 TTL 兜底标记 | 这不是误报；数据仍在，只有 `/attach gc confirm …` 才会删除。不需要这条检查就把 Valve 设为 `0` |
+| 「分组」页的分组方式设为「标签」并切到「对话」后，刚挂载或撤销的 KOS 标签没有即时出现在标签分组里 | Open WebUI 的分组页只在 `chat:list` 时重新拉取分组标签，不处理标签同步发出的 `chat:tags`；`chat:tags` 只刷新当前会话与全局标签 | 标签本身已经写入，挂载没有失败。缓解：刷新页面，或切到其他分组再回来；也可在分组内对任一对话增删一次标签并保存，触发标签重拉。下一次 `chat:list`（如对话完成）或实时连接重连后也会自愈 |
 
 ---
 
