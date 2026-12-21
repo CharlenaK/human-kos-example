@@ -3,7 +3,7 @@ title: Human KOS Open WebUI Sync
 author: Human KOS Phase 3 Reference Adapter
 version: 0.2.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Tool backing periodic DB III reconciliation. sync_chat_titles reads a lightweight (id,title) index and queries Open WebUI chats in bounded IN batches; sync_owui_projections reconciles five-facet KOS tags from DB III mappings, removes extra KOS tags, and cleans orphaned KOS tags/StatusHistory for chats whose DB III record was deleted. Non-KOS tags and DB III anchors are never modified by projection reconciliation.
+description: Zero-fork Open WebUI v0.14.3 Tool backing periodic DB III reconciliation. sync_chat_titles reads a lightweight (id,title) index and queries Open WebUI chats in bounded IN batches; sync_owui_projections reconciles five-facet KOS tags from DB III mappings, removes extra KOS tags, and cleans orphaned KOS tags/StatusHistory for chats whose DB III record was deleted. Non-KOS tags and DB III anchors are never modified by projection reconciliation.
 """
 
 from __future__ import annotations

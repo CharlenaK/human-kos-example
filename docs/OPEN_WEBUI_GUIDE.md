@@ -1,6 +1,9 @@
 # 把 Human KOS 接进 Open WebUI（零改源码图文指南）
 
-> 适用：Open WebUI `v0.14.0` 及以上（`v0.13.4` / `v0.13.5` 亦兼容，见 `Maintenance_Backlog.md` §5.2 的复测结论）；`kos-engine` 可以在本机跑，也可以在 Docker 里跑。
+> [!IMPORTANT]
+> **兼容性（2026-12-21 复测基线）：Open WebUI `v0.14.3` + Open Terminal `v0.19.4`。** `webui.url` 必须与浏览器地址栏的 origin 完全一致（如都为 `http://localhost:3000`）；否则 0.14.3 的 WS cookie 同源校验会导致 `io server disconnect` 重连风暴、`TypeError: Failed to fetch`、正文消失与机器抖动。Open Terminal 0.19.4 要求 Open WebUI ≥ 0.14.2；升级 OT 后须重启 Open WebUI（或重新保存机器设置）以刷新机器 OpenAPI 缓存。完整矩阵与升级检查见 §11。
+
+> 适用：Open WebUI `v0.14.3`（2026-12-21 复测）；`v0.14.0` ～ `0.14.3` 对本适配器兼容，`v0.13.4` / `v0.13.5` 亦兼容，见 `Maintenance_Backlog.md` §5.2 的复测结论；`kos-engine` 可以在本机跑，也可以在 Docker 里跑。
 > 目标：装完之后，你在聊天框里输入 `/attach 某个话题`，就能拿到五个维度的知识锚点；点消息上的按钮，就能看 2D 知识地图。
 
 ---
@@ -317,7 +320,7 @@ DB III 是独立账本，删 Open WebUI 里的会话**不会**自动带走已挂
 
 > **临时会话有单独的期限**。Open WebUI 的临时会话（`temporary:`，旧版 `local:`）不会出现在会话列表里，所以对账时按「存活」处理——否则在临时会话里做的每次 `/attach` 都会被误判成源会话已删除。代价是这类记录不会因差集而被判删，因此由 Filter Valve `unlisted_session_ttl_days`（默认 `30` 天）兜底：超过该天数没再 `/attach` 的临时会话，下一次 `/attach gc scan` 会把它**标记**为待清理（同样只标记、不删除），之后照常 `/attach gc` 查看、`/attach gc confirm …` 回收；若它在被标记之后又发生过 `/attach`，下一次 `scan` 会撤回标记（它仍活着），按当时的年龄重新判定。设为 `0` 表示关闭这条检查、临时会话永久保留。该检查只在 `/attach gc scan` 时执行，不跑后台定时任务。
 
-> 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。
+> 设置页的「删除所有对话记录」只会在 `on_chat_deleted_all = purge` 时同步 DB III；默认的 `mark_dangling` 对该事件是空操作，因为事件不带会话 id，无法精确定位。该事件在 Open WebUI 里的名字是 `chat.all_deleted`（`chat.deleted_all` 只是 webhook 用的旧别名，事件函数收不到它）；`kos_chat_delete_sync.py` `0.2.0` 已改为监听前者并兼容旧别名。
 
 > **在 `/map` 控制台删除后的清理**：控制台与 HTTP API 的删除发生在 Open WebUI 之外（拿不到它的登录令牌），所以**只删 DB III，不会在同一秒清理 Open WebUI 投影**。有三条补清路径：① 在该会话输入 `/attach detach`，即使 DB III 已无记录也会只清理投影；② 该会话**下一次普通对话**时 Filter 自愈，或运行 `/attach gc scan`；③ 每 10 分钟的周期自动化调用 `sync_owui_projections`，发现「有 KOS 标签、账本里却没有这条会话」后移除标签、把 KOS 状态轨迹折叠成一条撤销说明，并去掉标题徽章。周期对账只在引擎明确返回「无该会话」且会话列表未饱和时执行，引擎不可达则原样保留，避免误删。
 
@@ -412,10 +415,11 @@ Open WebUI 跨版本升级时会执行 Alembic 数据库迁移，**不能只靠�
 
 - **`v0.13.4 → v0.13.5`**：迁移 `5e7a2c9d4b13` 将历史消息迁入 `chat_message` 表并清空 `chat.chat` 中的 `history` JSON。直接换回 `v0.13.4` 镜像会看到空会话。
 - **`v0.13.5 → v0.14.0`**：一次执行 9 个迁移（终点 `3b7e1c9a5f20`），其中 `3b7e1c9a5f20_hash_api_keys.py` 对 API Key 做不可逆单向哈希（`downgrade()` 为空操作），`68fed817af47_automation_triggers_and_actions.py` 降级时会删除 `code` 型自动化。
+- **`v0.14.0 → v0.14.3`**：又新增 6 个迁移——`7d2f4b9c1e60`（resource_pin）、`99c4f364b9c2`（note_link / note_history）、`a8c3e5f2d917`（nonce）、`b475faffe76a`（archive_users）、`c4a9e2f71b36`（canvas）、`e3b7a1c95d24`（artifact），当前 head 为 `a8c3e5f2d917`。同时浏览器登录改为 HTTP-only cookie 会话（不再把 JWT 写进 `localStorage`；升级后旧标签页需要重新登录）。
 
 因此升级前**必须先备份整个 `open-webui` 数据卷**，需要回退时按以下两条路径之一操作：
 
-1. **路径 A（推荐，适用 `0.14.0 → 0.13.5` 与 `0.13.5 → 0.13.4`）——还原升级前的数据卷备份**：
+1. **路径 A（推荐，适用所有跨版本回滚，包括 `0.14.3 → 0.14.0`、`0.14.0 → 0.13.5` 与 `0.13.5 → 0.13.4`）——还原升级前的数据卷备份**：
    ```bash
    # 1) 升级前先打卷备份（示例命令）
    docker run --rm -v open-webui:/data -v "<backup_dir>:/backup" alpine \
@@ -427,10 +431,52 @@ Open WebUI 跨版本升级时会执行 Alembic 数据库迁移，**不能只靠�
      sh -c "rm -rf /data/* && tar xzf /backup/open-webui-data-YYYYMMDD.tar.gz -C /data"
    docker run -d --name open-webui ... ghcr.io/open-webui/open-webui:<rollback-tag>
    ```
-2. **路径 B（仅适用未启用 API Key 且无 `code` 型自动化，需把消息回填到 `chat.chat` 的场景）——显式执行 Alembic 降级后再换旧镜像**：
+2. **路径 B（仅适用未启用 API Key 且无 `code` 型自动化，且未跨 `0.14.1+` 的迁移重新用过新版数据；需把消息回填到 `chat.chat` 的场景）——显式执行 Alembic 降级后再换旧镜像**：
    ```bash
    # 仍在当前高版本容器内执行（或对 webui.db 副本先行验证）：
    docker exec -w /app/backend/open_webui open-webui \
      alembic -c /app/backend/open_webui/alembic.ini downgrade 9f6c2a8d1b43
    ```
-   降级到 `9f6c2a8d1b43` 会把 `chat_message` 中的消息回填到 `chat.chat.history`（`v0.13.4` 可读），但**无法还原已被 `3b7e1c9a5f20` 哈希过的 API Key**，且会移除 `v0.14.0` 的 `code` 型自动化；若部署依赖 API Key 或 `code` 型自动化，请始终使用路径 A。
+   降级到 `9f6c2a8d1b43` 会把 `chat_message` 中的消息回填到 `chat.chat.history`（`v0.13.4` 可读），但**无法还原已被 `3b7e1c9a5f20` 哈希过的 API Key**，且会移除 `v0.14.0` 的 `code` 型自动化；它也不会自动跨过 `0.14.1`～`0.14.3` 新增的 6 个迁移。若部署依赖 API Key 或 `code` 型自动化，或在 0.14.1+ 之后写过新版数据，请始终使用路径 A。
+
+---
+
+## 11. 兼容性与升级检查（2026-12-21：Open WebUI 0.14.3 / Open Terminal 0.19.4）
+
+### 11.1 版本矩阵
+
+| Open WebUI | Open Terminal | 本适配器 | 判定与说明 |
+| :--- | :--- | :--- | :--- |
+| `0.14.3` | `0.19.4` | `v0.1.0` 起（含本轮 `0.2.0`） | **兼容**（本次验证基线）：0.14.0→0.14.3 的插件扩展位（`utils/plugin.py`／`utils/actions.py`／`utils/valves.py`／`models/tags.py`／`utils/chat_id.py`）零 diff；`Event`／`Filter`／`Action` 钩子、`generate_chat_completion()`、`messages[]` 回写与 `chat.updated`／`chat.deleted` 语义未变。 |
+| `0.14.1`～`0.14.2` | `0.19.4` | 兼容 | `manage_*` 工具自 0.14.1 起支持，Git identity 等完整能力需 0.14.2。 |
+| `0.14.0` | `0.19.4` | 适配器可用，但机器接入不兼容 | OWUI 0.14.0 不认识 `manage_browser`／`manage_terminal`／`manage_desktop`；旧 OpenAPI 缓存还会调用已删的 `read_user_terminal` 等名称并得到 Not Found。 |
+| `0.14.0`～`0.14.3` | ≤ `0.19.2` | 兼容（旧工具名） | 旧版 OT 返回 8 个旧工具名，不适用于 0.19.4 的本文步骤。 |
+
+本轮「上游已 cover、可删除的自研」= **0 项**：DB III、标签投影、StatusHistory、标题同步、删除对账、`/attach` 与 MCP Apps 地图均未被 0.14.3 新功能替代，全部保留。
+
+插件修复：`kos_chat_delete_sync.py` 原先监听的 `chat.deleted_all` 只在 `LEGACY_EVENT_NAMES` 中，事件分发实际传 `__event_name__ = chat.all_deleted`，因此 `on_chat_deleted_all=purge` 从不生效（0.14.0 起既有缺陷）。`0.2.0` 改为 `chat.all_deleted` 并兼容旧别名，已补契约测试；部署后请把新源码重新粘贴到管理员面板 → 函数。`kos_chat_title_sync.py` `0.2.0` 同时忽略 0.14.3 新增的、`data` 仅含 `folder_id`／`folder_status`／`folder_priority`／`tag` 的无标题 `chat.updated`（不重读标题、不 `title-sync`）。
+
+### 11.2 升级检查清单（0.14.3 / 0.19.4）
+
+1. **版本门槛（P0）**：`GET /api/version` → `0.14.3`；OT 容器内 `pip show open-terminal` → `0.19.4`。OWUI ≥ 0.14.2；OWUI 0.14.0 不得配 OT 0.19.4。
+2. **刷新机器 OpenAPI 缓存（P0）**：升级 OT 后**重启 Open WebUI**（或机器 → 保存设置）。确认 `GET http://<host>:8000/openapi.json` 的 operationId 为 17 个，含且仅含 `manage_terminal`／`manage_browser`／`manage_desktop`，不再有 `read_user_terminal`／`send_user_terminal_input` 等旧名；`GET /api/config` 的 `features.search_sort` 为 `true`。重启后的 OWUI 日志应出现 `Initialized 1 terminal server(s)`。
+3. **`open_webui_access`（P0）**：0.14.2 起默认 `false`（缺少该键同样是 `false`）：`/tunnel` 不建立、`owui` CLI 与 Content Extraction 不可用。本部署**保留关闭（最小权限）**并在机器设置里显式写入 `open_webui_access=false`；若需要上述能力，到「机器 → 设置」打开后重启/重连。
+4. **终端工具语义（P1）**：OT 0.19.3 起 `user_shell_tools: auto`／`always` 只匹配已删除的旧名，**不再限制** `manage_terminal`；`manage_terminal` 在普通聊天的工具面可用。需要约束就到模型预设的 `toolIds`／机器访问授权里管理；自动化／内部消息由上游自动排除。旧值 `auto` 保留并标注为失效。
+5. **超时对齐（P1）**：OT `run_command` 默认等 300 s，OWUI `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER` 缺省回落 `AIOHTTP_CLIENT_TIMEOUT=300`，同值会彼此撞线。在 OT 用户配置 `/home/user/.config/open-terminal/config.toml` 写入 `execute_timeout = 240`（等价 env `OPEN_TERMINAL_EXECUTE_TIMEOUT=240`）并重启；或把 OWUI `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER` 提到 >300（如 420）。修改后用 ≥ 290 s 的命令确认先收到 `status: "running"` 而不是 HTTP 超时。
+6. **浏览器依赖（P1）**：0.19.3 删除 Browser Proxy；Browser tab 需 Chrome/Chromium。`features.browser=true` 且容器内 `/usr/bin/chromium` 存在。
+7. **旧客户端调用（P1）**：本仓无 `read_user_terminal`／`send_user_terminal_input`／`/api/terminals/user/output|input` 的调用；若有自写脚本，改用 `manage_terminal` 或带 bearer 的 `/api/terminals` 与 WS（`X-Session-Id`）。OWUI 残留的 `filter_user_terminal_tools()` 是无害 dead path。
+8. **文档与元数据（P2）**：适配器 README、函数 frontmatter 与本指南的适用版本位均为 `v0.14.3`（`v0.14.0+` 的引入说明保留）。
+9. **功能验收（建议）**：`/api/config` 的 terminal／browser／desktop／git／events／search_sort 为 true；`/map` 的 MCP Apps 握手、`/attach`／`/attach gc scan`／`/attach detach`、Action 按钮、`Ctrl+K tag:` 与 10 分钟 Code 自动化在 0.14.3 上正常；`chat.all_deleted` 的 `purge` 路径有契约测试。
+
+### 11.3 0.14.3 的认证变化：`webui.url` 必须与浏览器 origin 一致
+
+`0.14.3` 的 WebSocket 握手用 cookie 认证时会调用 `utils/sessions.py::socket_token()` → `same_origin()`；无 `Sec-Fetch-Site` 头的 WS 请求只把 Origin 与 **`webui.url`** 比对。若 `webui.url` 是 `http://<lan-ip>:3000` 而浏览器打开 `http://localhost:3000`，socket 会被服务端立即断开，前端在 `io server disconnect` 分支又立刻 `_socket.connect()`（绕过 socket.io 1–5 s 退避），约每秒 17 次 connect + 每次 connect 重拉整套数据 → 约 10 秒耗尽 Chrome 资源 → 全部 fetch 抛 `TypeError: Failed to fetch`：
+
+- 症状：会话正文十几秒后消失、`Layout changes not saved. TypeError: Failed to fetch`、机器在「General」与「不可用的机器」间抖动、输入框「此机器已离线或未与您共享」；点别的会话或 F5 后重复。
+- 修复：把 `webui.url` 改成**你实际访问的 origin**（本机为 `http://localhost:3000`），`docker restart open-webui`；一个实例的 WS cookie 同源校验只认这一个 origin。
+- 不要通过 `localStorage.token` 取 JWT：0.14.3 是 HTTP-only cookie 会话；脚本／验收改用 API key 或重新登录。
+- 这是 0.14.3 的认证取舍（0.14.0 没有 `utils/sessions.py`）；上游尚未修，本文先以配置规避。
+
+### 11.4 升级回滚差异
+
+0.14.1～0.14.3 新增 6 个迁移，当前 head `a8c3e5f2d917`；旧的 `alembic downgrade 9f6c2a8d1b43` 只到 v0.13.4 且不能跨过这些迁移。**跨 0.14.1+ 的回滚一律走 §10 的路径 A：还原升级前的整个 `open-webui` 数据卷备份**；cookie 会话升级后也需重新登录。

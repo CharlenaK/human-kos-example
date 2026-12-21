@@ -3,7 +3,7 @@ title: Human KOS Five-Facet /attach Filter
 author: Human KOS Phase 3 Reference Adapter
 version: 0.7.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings and edited user-message branches, DB III assistant_message_id metadata, automatic KOS command history stripping from normal LLM turns, auto-attach anchor replacement, and tag projection from the full DB III mapping set.
+description: Zero-fork Open WebUI v0.14.3 Filter Function for session-unrelated autonomous /attach (hybrid + taxonomy tree drill-down), /attach-manual + /attach confirm fallback, /attach detach revocation (tags and status trail collapse, shared tag labels kept), deterministic /attach gc, B1 collapsible bubbles, idempotent KOS commands on regenerated replies, inherited session-level KOS status on regenerated siblings and edited user-message branches, DB III assistant_message_id metadata, automatic KOS command history stripping from normal LLM turns, auto-attach anchor replacement, and tag projection from the full DB III mapping set.
 """
 
 from __future__ import annotations
