@@ -1,7 +1,7 @@
-"""Offline contract verification tests for the Open WebUI v0.13.4–v0.14.0 zero-fork thin adapter kit (P3-A7).
+"""Offline contract verification tests for the Open WebUI v0.13.4–v0.14.3 zero-fork thin adapter kit (P3-A7).
 
 Validates directly against Open WebUI v0.13.4 specifications (re-checked against
-v0.13.5 on 2026-12-07 and v0.14.0 on 2026-12-09) inspected in
+v0.13.5 on 2026-12-07, v0.14.0 on 2026-12-09 and v0.14.3 on 2026-12-21) inspected in
 `Client Reference/Open WebUI/repo/backend/open_webui/utils/mcp/apps.py`,
 `functions.py`, and `routers/automations.py` without modifying Open WebUI source.
 """
@@ -47,7 +47,7 @@ L1_CORE = Path(
 L1_EXT_DIR = Path(os.environ.get("KOS_EXT_DIR") or (L1_CORE.parent / "human_kos_ext"))
 
 # Exact domain regex copied from Open WebUI v0.13.4 backend/open_webui/utils/mcp/apps.py
-# (that file is byte-identical in v0.13.5 and v0.14.0, verified 2026-12-09)
+# (that file is byte-identical in v0.13.5, v0.14.0 and v0.14.3, verified 2026-12-21)
 _OWUI_APP_CSP_DOMAIN_RE = re.compile(
     r"(?:https?|wss?)://(?:\*\.)?(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]{1,5})?"
 )
@@ -277,7 +277,7 @@ async def test_chat_delete_event_then_attach_gc(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_chat_delete_sync_purge_policy_and_deleted_all(tmp_path: Path) -> None:
-    """Valve `purge` deletes immediately; `chat.deleted_all` bulk-purges one client only."""
+    """Valve `purge` deletes immediately; `chat.all_deleted` bulk-purges one client only."""
     ws = KosWorkspace.open_workspace(L1_CORE, L1_EXT_DIR, model_dir=None)
     bridge = PersonalBridgeDB(tmp_path / "personal_bridge.sqlite")
     app = create_app(ws, bridge)
@@ -319,13 +319,26 @@ async def test_chat_delete_sync_purge_policy_and_deleted_all(tmp_path: Path) -> 
             remaining = {s.external_session_id for s in bridge.list_sessions()}
             assert remaining == {"owui-p2", "cherry-p1"}
 
-            # 3b. mark mode is the default for the bulk event, so nothing is silently lost
+            # 3b. Open WebUI dispatches the canonical chat.all_deleted name (user subject,
+            # no chat ids). The default bulk policy is mark_dangling: no-op, nothing is lost.
+            await ev.event(
+                event={"event": "chat.all_deleted", "subject": {"type": "user", "id": "user-1"}},
+                __event_name__="chat.all_deleted",
+            )
+            assert bridge.get_stats()["sessions"] == 2
+
+            # 3c. the legacy alias still works for callers built against the old
+            # LEGACY_EVENT_NAMES spelling. Historically this was the only tested name,
+            # which masked the fact that Open WebUI never sends it as __event_name__.
             await ev.event(event={"event": "chat.deleted_all"}, __event_name__="chat.deleted_all")
             assert bridge.get_stats()["sessions"] == 2
 
-            # 3c. explicit bulk purge only touches the named client
+            # 3d. explicit bulk purge via the canonical event only touches this client
             ev.valves = ev.Valves(on_chat_deleted_all="purge")
-            await ev.event(event={"event": "chat.deleted_all"}, __event_name__="chat.deleted_all")
+            await ev.event(
+                event={"event": "chat.all_deleted", "subject": {"type": "user", "id": "user-1"}},
+                __event_name__="chat.all_deleted",
+            )
             remaining = {s.external_session_id for s in bridge.list_sessions()}
             assert remaining == {"cherry-p1"}
     finally:
@@ -2278,8 +2291,37 @@ async def test_chat_title_sync_event_and_periodic_tool(tmp_path: Path, monkeypat
             monkeypatch.setitem(sys.modules, "open_webui.models", models_pkg)
             monkeypatch.setitem(sys.modules, "open_webui.models.chats", chats_mod)
 
+            evt = event_mod.Event(http_client=client)
+            title_reads = 0
+            original_get_chat_title = host.get_chat_title_by_id
+
+            async def counting_get_chat_title(chat_id):
+                nonlocal title_reads
+                title_reads += 1
+                return await original_get_chat_title(chat_id)
+
+            host.get_chat_title_by_id = counting_get_chat_title
+
+            # 0.14.3 adds chat.updated events for folder status / priority and tag colours.
+            # They carry no title, so the handler must not re-read the host or POST title-sync.
+            for data in (
+                {"folder_id": "folder-1", "folder_status": "in_progress"},
+                {"folder_id": "folder-1", "folder_priority": "high"},
+                {"tag": "KOS"},
+            ):
+                await evt.event(
+                    event={
+                        "event": "chat.updated",
+                        "subject": {"type": "chat", "id": "chat-title-event"},
+                        "data": data,
+                    },
+                    __event_name__="chat.updated",
+                )
+            assert title_reads == 0
+            assert bridge.get_session_by_external("open_webui", "chat-title-event").title == "✦ 旧标题"
+
             # The event payload carries an old title, but the handler re-reads the host.
-            await event_mod.Event(http_client=client).event(
+            await evt.event(
                 event={
                     "event": "chat.updated",
                     "subject": {"type": "chat", "id": "chat-title-event"},
@@ -2291,6 +2333,7 @@ async def test_chat_title_sync_event_and_periodic_tool(tmp_path: Path, monkeypat
             assert synced is not None
             assert synced.title == "新标题"
             assert synced.title_synced_at != "2026-01-01T00:00:00Z"
+            assert title_reads == 1
 
             # A renamed, mounted session is picked up by the periodic reconciler; an
             # unmounted chat title appearing in Open WebUI never creates a DB III row.
