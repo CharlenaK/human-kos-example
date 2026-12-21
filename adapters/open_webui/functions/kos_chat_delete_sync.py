@@ -1,9 +1,9 @@
 """
 title: Human KOS DB III Chat Delete Sync
 author: Human KOS Phase 3 Reference Adapter
-version: 0.1.0
+version: 0.2.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Event Function. Listens to chat.deleted / chat.deleted_all on the official event bus and reflects the deletion into DB III (personal_bridge.sqlite) through kos-engine, so the personal ledger stops accumulating records whose source conversation is gone. Never modifies Open WebUI source.
+description: Zero-fork Open WebUI v0.14.3 Event Function. Listens to chat.deleted / chat.all_deleted on the official event bus and reflects the deletion into DB III (personal_bridge.sqlite) through kos-engine, so the personal ledger stops accumulating records whose source conversation is gone. The legacy chat.deleted_all alias is also accepted. Never modifies Open WebUI source.
 """
 
 from __future__ import annotations
@@ -15,7 +15,12 @@ from pydantic import BaseModel, Field
 
 SOURCE_CLIENT = "open_webui"
 CHAT_DELETED = "chat.deleted"
-CHAT_DELETED_ALL = "chat.deleted_all"
+# Open WebUI defines (and dispatches) chat.all_deleted. The old chat.deleted_all
+# spelling exists only in LEGACY_EVENT_NAMES for webhook matching, so the event
+# function never received it as __event_name__. Accept both spellings explicitly.
+CHAT_DELETED_ALL = "chat.all_deleted"
+LEGACY_CHAT_DELETED_ALL = "chat.deleted_all"
+CHAT_DELETED_ALL_NAMES = (CHAT_DELETED_ALL, LEGACY_CHAT_DELETED_ALL)
 
 
 class Event:
@@ -82,7 +87,7 @@ class Event:
         name = __event_name__ or str(payload.get("event") or "")
         if name == CHAT_DELETED:
             await self._on_chat_deleted(payload)
-        elif name == CHAT_DELETED_ALL:
+        elif name in CHAT_DELETED_ALL_NAMES:
             await self._on_chat_deleted_all()
 
     async def _on_chat_deleted(self, payload: Dict[str, Any]) -> None:

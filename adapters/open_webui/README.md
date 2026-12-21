@@ -1,18 +1,34 @@
-# Open WebUI `v0.14.0` 零 Fork 薄接入套件
+# Open WebUI `v0.14.3` 零 Fork 薄接入套件
 
-本目录提供面向 **Open WebUI `v0.14.0`** 的零源码修改（Zero-Fork）参考接入层，严格遵循 Phase 2 锁定结论（DEC-28 / G-05a=C / G-05b=1）：
+本目录提供面向 **Open WebUI `v0.14.3`** 的零源码修改（Zero-Fork）参考接入层，严格遵循 Phase 2 锁定结论（DEC-28 / G-05a=C / G-05b=1）：
 
 - **0 行 Open WebUI 源码修改**：全部 L2 Adapter Contract、L3 DB III（`personal_bridge.sqlite`）与 2D WebGL 知识世界地图均由独立进程 `kos-engine` 托管；不修改也不重分发 Open WebUI 本体，不触发其 50 用户品牌限制条款。
 - **旁路原生知识库、直连 L1**：不将 84,552 个 KOS 节点导入 Open WebUI 的 Chroma/向量库，避免存储翻倍与图谱边结构丢失。
 
+## 兼容性（0.14.3 / 0.19.4 复测，2026-12-21）
+
+| 组合 | 判定 | 说明 |
+| :--- | :---: | :--- |
+| Open WebUI `0.14.3` + Open Terminal `0.19.4` | 兼容 | 本次验证基线。 |
+| Open WebUI `0.14.0`～`0.14.2` + Open Terminal `0.19.4` | 不兼容（OT 侧） | OT `0.19.3` 删除了旧的 Browser/Terminal/Desktop 工具，改用 `manage_browser` / `manage_terminal` / `manage_desktop`；OWUI 需 ≥ `0.14.1`，Git identity 等完整能力需 ≥ `0.14.2`。升级 OT 后还必须重启 OWUI 或重新保存机器设置，刷新机器 OpenAPI 缓存。 |
+| 本适配器（Filter / Action / Event）vs OWUI `0.14.0`～`0.14.3` | 兼容 | 插件扩展位无签名级破坏；即使用旧 OWUI，插件本体也可用。`chat.all_deleted` 事件名修复见 `kos_chat_delete_sync.py` `0.2.0`。 |
+
+部署注意（完整版本矩阵见 [`docs/OPEN_WEBUI_GUIDE.md`](../../docs/OPEN_WEBUI_GUIDE.md) §11）：
+
+- **`webui.url` 必须与浏览器实际 origin 完全一致**（例如都用 `http://localhost:3000`）。OWUI `0.14.3` 的 WebSocket cookie 同源校验只比对 `webui.url`；不一致会触发 `io server disconnect` → 立即重连风暴 → `TypeError: Failed to fetch`、正文消失与机器抖动。
+- OWUI `0.14.2+` 起机器的 `open_webui_access` 默认关闭（不建 `/tunnel`，`owui` CLI 与 Content Extraction 不可用）；需要时到「机器 → 设置」打开。
+- OT `0.19.3+` 的 `manage_terminal` 不受 `user_shell_tools` 约束；旧的 `read_user_terminal` / `send_user_terminal_input` 与 `/api/terminals/user/{output,input}` 已删除，请改用 `manage_terminal` / `/api/terminals`。
+- 超时对齐：OT `run_command` 与 OWUI tool-server HTTP 的默认等待均为 300 s；设 `OPEN_TERMINAL_EXECUTE_TIMEOUT=240`（或把 `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER` 提到 >300）避免同一时刻互相取消。
+- Browser tab 需要 Chrome/Chromium（OT `0.19.3` 已删除 Browser Proxy）；`features.browser=true` 且容器内 `/usr/bin/chromium` 已确认。
+
 ## 套件内容
 
-| 文件 | 角色 | 对接 Open WebUI `v0.14.0` 原生扩展位 |
+| 文件 | 角色 | 对接 Open WebUI `v0.14.3` 原生扩展位 |
 | :--- | :--- | :--- |
 | [`functions/kos_auto_attach_action.py`](<functions/kos_auto_attach_action.py>) | **主力零气泡入口**：一键侧车自主五维检索（混合检索 + 层级树下钻）并直接挂载 DB III，以紧凑 `StatusHistory` 状态条呈现，不污染上下文 | 管理员面板 → 函数（Action 按钮） |
 | [`functions/kos_attach_filter.py`](<functions/kos_attach_filter.py>) | `/attach` 自主挂载（B1 折叠气泡 + 后续回合自动剥离历史）、`/attach-manual` + `/attach confirm` 手工备用、`/attach detach` 撤销挂载并清理投影、`/attach gc` 待清理对账 | 管理员面板 → 函数（Filter：`inlet`/`outlet` + `Valves`） |
 | [`functions/kos_explore_action.py`](<functions/kos_explore_action.py>) | 一键沿边 2-hop 拓扑探索与 2D 地图跳转 | 管理员面板 → 函数（Action 按钮） |
-| [`functions/kos_chat_delete_sync.py`](<functions/kos_chat_delete_sync.py>) | 订阅 `chat.deleted` / `chat.deleted_all`，把客户端删除同步进 DB III | 管理员面板 → 函数（**Event**：粘贴即注册，启用后全局生效，无需挂模型） |
+| [`functions/kos_chat_delete_sync.py`](<functions/kos_chat_delete_sync.py>) | 订阅 `chat.deleted` / `chat.all_deleted`（并兼容旧别名 `chat.deleted_all`），把客户端删除同步进 DB III | 管理员面板 → 函数（**Event**：粘贴即注册，启用后全局生效，无需挂模型） |
 | [`functions/kos_chat_title_sync.py`](<functions/kos_chat_title_sync.py>) | 订阅 `chat.updated`，把重命名／生成标题同步进 DB III（剥离 `✦ ` 徽章） | 管理员面板 → 函数（**Event**：同上，无需挂模型） |
 | [`tools/kos_chat_title_sync_tool.py`](<tools/kos_chat_title_sync_tool.py>) | 周期对账用的 Tool：轻量标题索引 + 分批 `IN` 查询；按 DB III 全量锚点同步 KOS 标签，并清理仍带 KOS 标签的无账本会话投影 | 工作空间 → 工具（Tool `Human KOS Open WebUI Sync`），再被定时自动化调用 |
 | [`mcp/mcp_server_config.json`](<mcp/mcp_server_config.json>) | MCP Tools + MCP Apps（`ui://kos-engine/map`）字段对照表 | 管理员面板 → 设置 → 扩展功能 → 外部工具服务器 |
@@ -43,7 +59,7 @@
 
 4. **导入五个 Function**：管理员面板 → 函数 → 创建 → 粘贴（或「从链接导入」）五个 `.py` 文件（`kos_auto_attach_action.py`、`kos_attach_filter.py`、`kos_explore_action.py`、`kos_chat_delete_sync.py`、`kos_chat_title_sync.py`），并打开「已启用」。其中 `kos_chat_delete_sync.py` 与 `kos_chat_title_sync.py` 是 **Event** 型：粘贴后自动识别，启用即对所有用户生效，不需要挂到模型上。
 
-   **周期 Open WebUI 对账（可选但推荐）**：在工作空间 → 工具创建 `adapters/open_webui/tools/kos_chat_title_sync_tool.py`（启用后显示名 `Human KOS Open WebUI Sync`），记下它的 Tool id；再按 [`automations/title_sync_rrule.json`](<automations/title_sync_rrule.json>) 创建一个 **Code 型**定时自动化。模板已按 Open WebUI v0.14.0 的 `AutomationForm` 嵌套为 `data.triggers[0].rrule` 与 `data.action.code`：把触发器 RRULE 设为模板的 `data.triggers[0].rrule`，把 Code 设为 `data.action.code`，并替换其中的 `<KOS_TITLE_SYNC_TOOL_ID>`（Tool id）与 `<YOUR_MODEL_ID>`（任一可用模型，代码不会调用模型）。不要填写旧的顶层 `rrule`/`action` 或 `tool_ids`；工具审批由 Open WebUI 保存代码时写入 `data.action.tools`。该 Code 每 10 分钟依次调用 `sync_chat_titles` 与 `sync_owui_projections`：前者按「轻量标题索引 → 分批 `IN` 查询 → 只回写差异」同步标题；后者按 DB III 的全量锚点同步 Open WebUI KOS 标签，并清理仍带 KOS 标签、但 DB III 已无记录的孤儿投影与状态轨迹（立即用 `/attach detach` 也可以）。标题事件漏收、第三方直接改 ORM，或者从 `/map` 删除后遗留投影，都会在下一轮补齐。
+   **周期 Open WebUI 对账（可选但推荐）**：在工作空间 → 工具创建 `adapters/open_webui/tools/kos_chat_title_sync_tool.py`（启用后显示名 `Human KOS Open WebUI Sync`），记下它的 Tool id；再按 [`automations/title_sync_rrule.json`](<automations/title_sync_rrule.json>) 创建一个 **Code 型**定时自动化。模板已按 Open WebUI v0.14.3 的 `AutomationForm` 嵌套为 `data.triggers[0].rrule` 与 `data.action.code`：把触发器 RRULE 设为模板的 `data.triggers[0].rrule`，把 Code 设为 `data.action.code`，并替换其中的 `<KOS_TITLE_SYNC_TOOL_ID>`（Tool id）与 `<YOUR_MODEL_ID>`（任一可用模型，代码不会调用模型）。不要填写旧的顶层 `rrule`/`action` 或 `tool_ids`；工具审批由 Open WebUI 保存代码时写入 `data.action.tools`。该 Code 每 10 分钟依次调用 `sync_chat_titles` 与 `sync_owui_projections`：前者按「轻量标题索引 → 分批 `IN` 查询 → 只回写差异」同步标题；后者按 DB III 的全量锚点同步 Open WebUI KOS 标签，并清理仍带 KOS 标签、但 DB III 已无记录的孤儿投影与状态轨迹（立即用 `/attach detach` 也可以）。标题事件漏收、第三方直接改 ORM，或者从 `/map` 删除后遗留投影，都会在下一轮补齐。
 
 5. **把它们挂到模型上**：工作空间 → 模型 → 创建 → 基础模型选你常用的那个，然后在同一个页面里选上 **工具** = `Human KOS Engine`、**筛选** = `/attach Filter`、**操作** = `Auto-Attach Action` + `Topological Explore Action`，保存。之后选这个模型聊天即可。
 
@@ -85,7 +101,8 @@ KOS 的挂载是**会话级**的，因此两种操作都不需要重新挂载；
 Open WebUI 的会话标题是唯一来源；DB III 只保存**去掉开头 `✦ ` 徽章后的规范标题**。
 
 - **首次挂载**：Action/Filter 写入 DB III 前先读宿主标题并剥离 `✦ `；之后函数给宿主标题加徽章不会改变 DB III 标题。
-- **实时同步**：`kos_chat_title_sync.py`（Event）订阅 `chat.updated`，手工重命名、生成标题等经 Open WebUI 更新路由的改动会立即回写 DB III；处理器会重新读取当前标题，不信任事件里的旧值。
+- **实时同步**：`kos_chat_title_sync.py`（Event，`0.2.0`）订阅 `chat.updated`，手工重命名、生成标题等经 Open WebUI 更新路由的改动会立即回写 DB III；处理器会重新读取当前标题，不信任事件里的旧值。
+- **0.14.3 的非标题 `chat.updated` 降噪**：文件夹状态／优先级与标签改色事件只带 `folder_id` / `folder_status` / `folder_priority` / `tag`，不含标题；`0.2.0` 直接跳过，不重读宿主标题也不发 `title-sync`。
 - **周期兜底**：Open WebUI 服务端自动标题生成、第三方函数直接调用 `Chats.update_chat_title_by_id`／直接改库等路径不发 `chat.updated`；`kos_chat_title_sync_tool.py` 通过定时自动化执行两件事：
   - `sync_chat_titles`：按「轻量标题索引 → 分批 `IN` 查询标题 → 只回写差异」对齐 DB III 标题；
   - `sync_owui_projections`：按 DB III 的全量锚点重算 KOS 标签，清理仍带 KOS 标签、但 DB III 已无会话的孤儿标签与状态轨迹，并保留非 KOS 标签。即使事件漏收、第三方直接改库，或从 `/map` 删除记录，下一轮也会对齐。
@@ -121,13 +138,15 @@ Open WebUI 的会话标题是唯一来源；DB III 只保存**去掉开头 `✦ 
 - 插件输出用 `message` 事件直接写进对话（前缀「Human KOS 插件输出（非模型生成）」）；
 - `outlet` 用插件自己的输出重建该回合的 `content` **与** `output`，模型的话术不再进入可见气泡（0.13.x 渲染的是结构化 `output`，只改 `content` 不够）。
 
-### 批量删除（`chat.deleted_all`）的边界
+### 批量删除（`chat.all_deleted`）的边界
 
-`chat.deleted_all` 只带 `subject.id`（用户 id），**没有会话 id**，因此：
+Open WebUI 定义并分发的名字是 `chat.all_deleted`（`chat.deleted_all` 只是 `LEGACY_EVENT_NAMES` 中的旧别名，事件函数收到的 `__event_name__` 不会是它）。`chat.all_deleted` 只带 `subject.id`（用户 id），**没有会话 id**，因此：
 
 - `on_chat_deleted_all = purge`：把该 Client 贡献的全部 DB III 会话当作孤儿，标记后删除（实测可用，含此前遗留的 dangling 记录）；
 - `on_chat_deleted_all = mark_dangling`（默认）：**什么都不做**——无法精确定位要标记哪几条，宁可不动账本；
 - Valve 是整体覆盖式写入：通过 `POST /api/v1/functions/id/<id>/valves/update` 只发一个键会清掉其余键，必须发送完整的 Valve 字典。
+
+`kos_chat_delete_sync.py` `0.2.0` 同时接受 `chat.all_deleted` 与旧别名 `chat.deleted_all` 作为 `__event_name__`，但生产上 Open WebUI 只发前者。升级插件后请重新粘贴该 Function 的源码并确认 `version: 0.2.0`；否则 `on_chat_deleted_all=purge` 在 0.14.0–0.14.3 上都不会命中。
 
 > 事件是「删除后」通知且失败只写日志，因此 kos-engine 停机期间漏收的事件需要靠 `/attach gc scan` 或 `POST /v1/bridge/sessions/reconcile` 补齐。实测确认：停机期间删掉的会话不会自动变成 `dangling`；`scan` 用当前会话 id 做差集后标记，随后 `/attach gc` 就能列出并清理。`scan` 只标记不删除，且读不到会话列表时（例如宿主内部接口不可用）会明确报错并保持账本不动。
 

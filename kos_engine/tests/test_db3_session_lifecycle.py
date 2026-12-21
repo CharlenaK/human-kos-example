@@ -220,7 +220,7 @@ def test_reconcile_marks_orphans_and_skips_known_ids(tmp_path: Path) -> None:
 
 
 def test_reconcile_with_empty_known_set_purges_one_client_only(tmp_path: Path) -> None:
-    """`chat.deleted_all` semantics: an empty known-id set purges every session of that client."""
+    """`chat.all_deleted` semantics: an empty known-id set purges every session of that client."""
     with PersonalBridgeDB(tmp_path / "bridge.sqlite") as db:
         db.upsert_session(_session("owui-1"))
         db.upsert_session(_session("owui-2"))

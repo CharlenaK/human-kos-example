@@ -1,9 +1,9 @@
 """
 title: Human KOS Chat Title Sync
 author: Human KOS Phase 3 Reference Adapter
-version: 0.1.0
+version: 0.2.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Event Function. Listens to chat.updated on the official event bus and reflects rename / generated-title changes into DB III through kos-engine. The optional attached badge (✦ ) is stripped before the title reaches DB III; the host title itself is never modified.
+description: Zero-fork Open WebUI v0.14.3 Event Function. Listens to chat.updated on the official event bus and reflects rename / generated-title changes into DB III through kos-engine. Folder status / priority / tag-color chat.updated events carry no title and are ignored. The optional attached badge (✦ ) is stripped before the title reaches DB III; the host title itself is never modified.
 """
 
 from __future__ import annotations
@@ -17,6 +17,9 @@ SOURCE_CLIENT = "open_webui"
 CHAT_UPDATED = "chat.updated"
 _ATTACHED_TITLE_BADGE = "✦ "
 _UNLISTED_CHAT_ID_PREFIXES = ("temporary:", "local:")
+# Open WebUI 0.14.3 also emits chat.updated for folder status / priority and tag-colour
+# changes. Those payloads carry no title and do not need a host title read or title-sync POST.
+_NON_TITLE_UPDATE_KEYS = frozenset({"folder_id", "folder_status", "folder_priority", "tag"})
 
 
 def _canonical_title(title: Any) -> str:
@@ -64,6 +67,12 @@ class Event:
             return None
 
     @staticmethod
+    def _is_non_title_update(payload: Dict[str, Any]) -> bool:
+        """True for the metadata-only chat.updated events added by Open WebUI 0.14.3."""
+        data = payload.get("data")
+        return isinstance(data, dict) and bool(data) and set(data).issubset(_NON_TITLE_UPDATE_KEYS)
+
+    @staticmethod
     def _chat_id(payload: Dict[str, Any]) -> str:
         subject = payload.get("subject") or {}
         if isinstance(subject, dict) and subject.get("id") and subject.get("type") in (None, "chat"):
@@ -98,6 +107,8 @@ class Event:
         payload = event or {}
         name = __event_name__ or str(payload.get("event") or "")
         if name != CHAT_UPDATED or not self.valves.sync_on_chat_updated:
+            return
+        if self._is_non_title_update(payload):
             return
         chat_id = self._chat_id(payload)
         if not chat_id or chat_id.startswith(_UNLISTED_CHAT_ID_PREFIXES):

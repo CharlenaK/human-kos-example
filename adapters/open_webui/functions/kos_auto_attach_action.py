@@ -3,7 +3,7 @@ title: Human KOS Auto-Attach Action
 author: Human KOS Phase 3 Reference Adapter
 version: 0.6.0
 license: MIT
-description: Zero-fork Open WebUI v0.14.0 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Every auto-attach run replaces the session's complete previous anchor set (auto and manual); clicking on a newly regenerated sibling or an edited user-message branch resets the session mount first. Tags are projected from the full DB III mapping set; every DB III session records its regeneration_index and assistant_message_id.
+description: Zero-fork Open WebUI v0.14.3 Action Function that runs session-unrelated autonomous 5-facet retrieval (hybrid + taxonomy tree drill-down) via kos-engine and commits verified anchors to DB III with zero extra chat bubbles and a compact StatusHistory UI that replaces its own previous trail on re-run. Every auto-attach run replaces the session's complete previous anchor set (auto and manual); clicking on a newly regenerated sibling or an edited user-message branch resets the session mount first. Tags are projected from the full DB III mapping set; every DB III session records its regeneration_index and assistant_message_id.
 """
 
 from __future__ import annotations
